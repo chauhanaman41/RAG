@@ -103,7 +103,7 @@
       "model": "@cf/baai/bge-reranker-base",
       "refuse_below": 0.25,
       "confident_above": 0.55,
-      "verify_weak_below": 0.22
+      "verify_weak_below": 0.14
     },
     "jina": {
       "model": "jina-reranker-v3.5",

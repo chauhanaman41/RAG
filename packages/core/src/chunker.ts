@@ -2,9 +2,12 @@ import { getConfig } from "./config";
 import type { BBox, ChunkInput, TemplateId } from "./schemas";
 import { detectTemplate, TEMPLATES } from "./templates";
 import {
+  capEmbeddingText,
+  cleanExtractedText,
   computeTfIdfKeywords,
   estimateTokens,
   extractDeterministicEntities,
+  linearizeTableText,
   normalizeText
 } from "./text";
 
@@ -167,8 +170,9 @@ export function chunkDocument(input: ChunkDocumentInput): {
   chunks: ChunkInput[];
 } {
   const cfg = getConfig().limits.chunking;
-  const rawJoined =
-    input.text ?? (input.blocks ?? []).map((b) => b.text).join("\n\n");
+  const rawJoined = cleanExtractedText(
+    input.text ?? (input.blocks ?? []).map((b) => b.text).join("\n\n")
+  );
   const template: TemplateId =
     !input.template || input.template === "auto"
       ? detectTemplate(rawJoined, input.fileName)
@@ -307,7 +311,9 @@ export function chunkDocument(input: ChunkDocumentInput): {
     const nextId = idx < drafts.length - 1 ? `${input.docId}::c${idx + 1}` : null;
     const headingLine = d.heading_path.length ? ` > ${d.heading_path.join(" / ")}` : "";
     const header = `[${input.docTitle}${headingLine}]`;
-    const contextual = `${header}\n${d.text}`;
+    const bodyForEmbedding =
+      template === "table" ? linearizeTableText(d.text) : d.text;
+    const contextual = capEmbeddingText(`${header}\n${bodyForEmbedding}`, 2000, 512);
     const tokenCount = Math.min(maxTokens, Math.max(1, estimateTokens(d.text)));
     const charStart = cursor;
     const charEnd = charStart + d.text.length;

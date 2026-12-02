@@ -1,65 +1,76 @@
 "use client";
 
-import { useState } from "react";
-import { parseAnswerOutput, type RetrievedSource } from "@inkwell/core";
+import React from "react";
+import ReactMarkdown from "react-markdown";
+import remarkGfm from "remark-gfm";
+import { parseAnswerOutput, stripStreamingFences, type RetrievedSource, type VerifyResult } from "@inkwell/core";
 import type { QueryRunState } from "@/lib/sse-reducer";
 import { SketchViz } from "./SketchViz";
 
-function renderInlineCitations(
-  text: string,
-  sources: RetrievedSource[],
-  onSelectCitation: (idx: number) => void
-) {
-  const parts = text.split(/(\[\d+\])/g);
-  return parts.map((part, i) => {
-    const m = part.match(/^\[(\d+)\]$/);
-    if (!m) return <span key={i}>{part}</span>;
-    const idx = Number(m[1]);
-    const src = sources.find((s) => s.index === idx);
-    return (
-      <button
-        key={i}
-        type="button"
-        className="cite-pill"
-        aria-label={src ? `Citation ${idx}: ${src.doc_title}` : `Citation ${idx}`}
-        onClick={() => onSelectCitation(idx)}
-      >
-        [{idx}]
-      </button>
-    );
-  });
+function highlightWeakClaims(
+  node: React.ReactNode,
+  weakChecks: VerifyResult[]
+): React.ReactNode {
+  if (weakChecks.length === 0) return node;
+  if (typeof node === "string") {
+    for (const wc of weakChecks) {
+      const cleanSentence = wc.sentence.replace(/\[\d+\]/g, "").trim();
+      if (!cleanSentence || cleanSentence.length < 12) continue;
+      const needle = cleanSentence.slice(0, 48);
+      const idx = node.indexOf(needle);
+      if (idx >= 0) {
+        const end = Math.min(node.length, idx + cleanSentence.length);
+        return (
+          <>
+            {node.slice(0, idx)}
+            <span
+              className="weak-verify"
+              title={`Low relevance match (verifier score: ${wc.min_score.toFixed(2)}) — verify directly against the cited passage.`}
+            >
+              {node.slice(idx, end)}
+            </span>
+            {node.slice(end)}
+          </>
+        );
+      }
+    }
+    return node;
+  }
+  if (Array.isArray(node)) {
+    return node.map((child, i) => (
+      <React.Fragment key={i}>{highlightWeakClaims(child, weakChecks)}</React.Fragment>
+    ));
+  }
+  return node;
 }
 
 export function AnswerView({
   state,
   onFollowUp,
   onRetry,
-  onInspectSource
+  onSelectCitation
 }: {
   state: QueryRunState;
   onFollowUp: (q: string) => void;
   onRetry: () => void;
-  onInspectSource: (source: RetrievedSource) => void;
+  onSelectCitation: (source: RetrievedSource) => void;
 }) {
-  const [activeCite, setActiveCite] = useState<number | null>(null);
-
-  // Strip fenced blocks cleanly while streaming or after completion
+  const streamed = stripStreamingFences(state.answerRaw);
   const cleanProse = state.done
     ? parseAnswerOutput(state.answerRaw).markdown
-    : state.answerRaw.replace(/```(?:viz|json)[\s\S]*$/i, "").trim();
+    : streamed.prose;
 
-  const weakSentenceSet = new Set(
-    state.verifyChecks.filter((c) => c.weak).map((c) => c.sentence.trim())
-  );
+  const weakChecks = state.verifyChecks.filter((c) => c.weak);
 
-  const selectedSource =
-    activeCite !== null ? state.sources.find((s) => s.index === activeCite) ?? null : null;
+  // Rewrite [n] citations to internal markdown links handled as interactive buttons
+  const markdownWithCites = cleanProse.replace(/\[(\d+)\]/g, "[[$1]](#inkwell-cite-$1)");
 
   if (!cleanProse && !state.running && !state.error && !state.routerInfo) {
     return (
-      <div className="card" style={{ minHeight: 160, display: "flex", alignItems: "center", justifyContent: "center" }}>
-        <p className="muted" style={{ margin: 0 }}>
-          Paste or upload documents on the left, then ask a question to get a grounded answer with clickable citations and sketch visuals.
+      <div className="card" style={{ padding: "28px 20px", textAlign: "center" }}>
+        <p style={{ margin: 0, fontWeight: 600 }}>Ready to explore your sources</p>
+        <p className="muted" style={{ margin: "6px 0 0" }}>
+          Drop a PDF, DOCX, CSV, or paste notes in the sidebar, then ask any question above.
         </p>
       </div>
     );
@@ -68,13 +79,13 @@ export function AnswerView({
   return (
     <section className="card" aria-label="Answer">
       {state.routerInfo?.banner && (
-        <div className="banner banner-warn" role="status">
+        <div className="banner banner-warn" role="status" style={{ marginBottom: 12 }}>
           {state.routerInfo.banner}
         </div>
       )}
 
       {state.correction && (
-        <div className="banner" role="status" style={{ fontSize: "0.84rem" }}>
+        <div className="info-box" role="status" style={{ marginBottom: 12 }}>
           <strong>0-LLM-Call Retry:</strong> {state.correction.reason}
         </div>
       )}
@@ -85,57 +96,52 @@ export function AnswerView({
         </div>
       )}
 
-      <div style={{ whiteSpace: "pre-wrap", fontSize: "1rem" }} aria-live="polite">
-        {cleanProse.split(/(?<=[.!?])\s+/).map((sentence, idx) => {
-          const isWeak = weakSentenceSet.has(sentence.trim());
-          return (
-            <span
-              key={idx}
-              className={isWeak ? "weak-verify" : undefined}
-              title={isWeak ? "Low relevance match against cited source" : undefined}
-            >
-              {renderInlineCitations(sentence, state.sources, (n) =>
-                setActiveCite((prev) => (prev === n ? null : n))
-              )}{" "}
-            </span>
-          );
-        })}
+      <div className="markdown-prose" aria-live="polite">
+        <ReactMarkdown
+          remarkPlugins={[remarkGfm]}
+          components={{
+            a({ href, children }) {
+              if (href && href.startsWith("#inkwell-cite-")) {
+                const idx = Number(href.replace("#inkwell-cite-", ""));
+                const src = state.sources.find((s) => s.index === idx);
+                return (
+                  <button
+                    type="button"
+                    className="cite-pill"
+                    aria-label={src ? `Citation ${idx}: ${src.doc_title}` : `Citation ${idx}`}
+                    onClick={() => src && onSelectCitation(src)}
+                  >
+                    [{idx}]
+                  </button>
+                );
+              }
+              return (
+                <a href={href} target="_blank" rel="noreferrer">
+                  {children}
+                </a>
+              );
+            },
+            p({ children }) {
+              return <p>{highlightWeakClaims(children, weakChecks)}</p>;
+            },
+            li({ children }) {
+              return <li>{highlightWeakClaims(children, weakChecks)}</li>;
+            }
+          }}
+        >
+          {markdownWithCites}
+        </ReactMarkdown>
       </div>
 
-      {weakSentenceSet.size > 0 && (
-        <div className="muted" style={{ marginTop: 8, color: "var(--amber)" }}>
-          Amber wavy underline indicates a &ldquo;Low relevance match&rdquo; flagged by the post-answer verifier.
+      {streamed.sketchingViz && state.running && (
+        <div className="info-box" style={{ marginTop: 10 }}>
+          Sketching visual...
         </div>
       )}
 
-      {selectedSource && (
-        <div
-          className="banner"
-          role="dialog"
-          aria-label={`Source ${selectedSource.index} snippet`}
-          style={{ marginTop: 12, background: "var(--accent-soft)", borderColor: "var(--accent)" }}
-        >
-          <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8 }}>
-            <strong>
-              [{selectedSource.index}] {selectedSource.doc_title}
-              {selectedSource.page ? ` (p. ${selectedSource.page})` : ""}
-            </strong>
-            <div style={{ display: "flex", gap: 8 }}>
-              <button type="button" className="btn" onClick={() => onInspectSource(selectedSource)}>
-                Inspect Source
-              </button>
-              <button type="button" className="btn" onClick={() => setActiveCite(null)}>
-                Close
-              </button>
-            </div>
-          </div>
-          <p style={{ margin: "8px 0 0", fontSize: "0.9rem" }}>
-            {selectedSource.text.slice(0, selectedSource.highlight_start)}
-            <mark className="highlight-span">
-              {selectedSource.text.slice(selectedSource.highlight_start, selectedSource.highlight_end)}
-            </mark>
-            {selectedSource.text.slice(selectedSource.highlight_end)}
-          </p>
+      {weakChecks.length > 0 && (
+        <div className="muted" style={{ marginTop: 8, color: "var(--amber)" }}>
+          Dotted amber underline indicates a low relevance verifier match; hover to inspect score.
         </div>
       )}
 
@@ -145,12 +151,7 @@ export function AnswerView({
         <div className="banner banner-error" role="alert" style={{ marginTop: 12 }}>
           <div>{state.error.message}</div>
           {state.error.retryable && (
-            <button
-              type="button"
-              className="btn"
-              style={{ marginTop: 8 }}
-              onClick={onRetry}
-            >
+            <button type="button" className="btn" style={{ marginTop: 8 }} onClick={onRetry}>
               Retry Query
             </button>
           )}
@@ -158,8 +159,8 @@ export function AnswerView({
       )}
 
       {state.done && state.done.follow_ups.length > 0 && (
-        <div style={{ marginTop: 12 }}>
-          <div className="muted" style={{ marginBottom: 6 }}>Follow-up questions:</div>
+        <div style={{ marginTop: 14, borderTop: "1px solid var(--border)", paddingTop: 12 }}>
+          <div className="muted" style={{ marginBottom: 6 }}>Follow-up questions</div>
           <div className="pill-row">
             {state.done.follow_ups.map((fu, i) => (
               <button

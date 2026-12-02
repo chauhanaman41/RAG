@@ -25,6 +25,41 @@ export async function GET(req: Request) {
   );
 
   const session = await ctx.router.state.getSessionMeta(ctx.sessionId);
+  if (session && session.documents.length === 0) {
+    // Heal session metadata from Qdrant if chunks exist in vector store without Redis doc meta
+    try {
+      const orphaned = await ctx.router.vector.listSessionChunks(ctx.sessionId, { kind: "chunk" });
+      if (orphaned.length > 0) {
+        const byDoc = new Map<string, typeof orphaned>();
+        for (const c of orphaned) {
+          const arr = byDoc.get(c.doc_id) ?? [];
+          arr.push(c);
+          byDoc.set(c.doc_id, arr);
+        }
+        for (const [docId, list] of byDoc.entries()) {
+          const first = list[0]!;
+          session.documents.push({
+            doc_id: docId,
+            doc_title: first.doc_title,
+            doc_hash: first.doc_hash,
+            template: "general",
+            chunk_count: list.length,
+            total_tokens: list.reduce((a, c) => a + c.token_count, 0),
+            workspace_ids: first.workspace_ids,
+            status: "ready",
+            created_at: new Date().toISOString()
+          });
+          for (const wsId of first.workspace_ids) {
+            const ws = session.workspaces.find((w) => w.id === wsId);
+            if (ws && !ws.doc_ids.includes(docId)) ws.doc_ids.push(docId);
+          }
+        }
+        await ctx.router.state.saveSessionMeta(session);
+      }
+    } catch {
+      // Best-effort sync
+    }
+  }
   const day = utcDayKey();
   const ipCeil = resolveIpCeilings(ctx.ip);
 
@@ -65,6 +100,41 @@ export async function DELETE(req: Request) {
   if (docId) {
     await ctx.router.vector.deletePoints(ctx.sessionId, { docId });
     const session = await ctx.router.state.getSessionMeta(ctx.sessionId);
+  if (session && session.documents.length === 0) {
+    // Heal session metadata from Qdrant if chunks exist in vector store without Redis doc meta
+    try {
+      const orphaned = await ctx.router.vector.listSessionChunks(ctx.sessionId, { kind: "chunk" });
+      if (orphaned.length > 0) {
+        const byDoc = new Map<string, typeof orphaned>();
+        for (const c of orphaned) {
+          const arr = byDoc.get(c.doc_id) ?? [];
+          arr.push(c);
+          byDoc.set(c.doc_id, arr);
+        }
+        for (const [docId, list] of byDoc.entries()) {
+          const first = list[0]!;
+          session.documents.push({
+            doc_id: docId,
+            doc_title: first.doc_title,
+            doc_hash: first.doc_hash,
+            template: "general",
+            chunk_count: list.length,
+            total_tokens: list.reduce((a, c) => a + c.token_count, 0),
+            workspace_ids: first.workspace_ids,
+            status: "ready",
+            created_at: new Date().toISOString()
+          });
+          for (const wsId of first.workspace_ids) {
+            const ws = session.workspaces.find((w) => w.id === wsId);
+            if (ws && !ws.doc_ids.includes(docId)) ws.doc_ids.push(docId);
+          }
+        }
+        await ctx.router.state.saveSessionMeta(session);
+      }
+    } catch {
+      // Best-effort sync
+    }
+  }
     if (session) {
       session.documents = session.documents.filter((d) => d.doc_id !== docId);
       for (const ws of session.workspaces) {

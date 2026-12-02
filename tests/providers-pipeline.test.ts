@@ -303,4 +303,85 @@ describe("ProviderRouter, atomic limits, abuse, and all 7 degradation rungs", ()
     const r7Err = r7Events.find((e) => e.type === "error");
     expect(r7Err && r7Err.type === "error" && r7Err.code).toBe("VECTOR_UNREACHABLE");
   });
+
+  it("bisects Cloudflare Embed HTTP 400 batches, registers doc on batch 0, and verifies multi-cited claims without flagging uncited intro", async () => {
+    // 1. Bisect HTTP 400 in CloudflareEmbeddingClient
+    const origFetch = globalThis.fetch;
+    const cfClient = new CloudflareEmbeddingClient("acc1", "tok1");
+    let callCount = 0;
+    globalThis.fetch = (async (_url: unknown, init?: RequestInit) => {
+      callCount++;
+      const body = JSON.parse(String(init?.body ?? "{}")) as { text: string[] };
+      if (body.text.length > 1) {
+        return new Response("Bad request batch", { status: 400 });
+      }
+      return new Response(
+        JSON.stringify({ success: true, result: { data: [new Array(1024).fill(0.1)] } }),
+        { status: 200 }
+      );
+    }) as typeof fetch;
+
+    try {
+      const res = await cfClient.embed(["First valid chunk", "   ", "Second valid chunk"]);
+      expect(res.vectors.length).toBe(3);
+      expect(callCount).toBe(3); // 1 batch-of-2 400 + 2 bisected single-item 200s
+    } finally {
+      globalThis.fetch = origFetch;
+    }
+
+    // 2. Registers doc on batch 0 with status='indexing' then 'ready' on final batch
+    const router = new ProviderRouter();
+    const text1 = "First section on encryption retention for 30 days.";
+    const hash = await sha256Hex(text1);
+    const { chunks } = chunkDocument({
+      docId: "doc_multi",
+      docTitle: "Multi Batch Doc",
+      docHash: hash,
+      template: "contract",
+      text: text1
+    });
+
+    for await (const _ of runIngestPipeline({
+      router,
+      sessionId: "s_multi",
+      ip: "10.0.0.2",
+      batch: {
+        doc_id: "doc_multi",
+        doc_title: "Multi Batch Doc",
+        doc_hash: hash,
+        workspace_id: "default",
+        template: "contract",
+        total_chunks: 2,
+        batch_index: 0,
+        total_batches: 2,
+        chunks
+      }
+    })) {
+      // batch 0
+    }
+    const metaMid = await router.state.getSessionMeta("s_multi");
+    expect(metaMid?.documents[0]?.status).toBe("indexing");
+
+    // 3. Stage 10 skips uncited intro and takes max/combined support across multi-cited [1, 2]
+    const multiCiteLlm = new FakeLLM("gemini", "gemini-3.5-flash-lite", async function* () {
+      yield {
+        delta:
+          "Here is an introductory overview with zero citations.\n\n" +
+          "Snapshots last 30 days and termination requires 45 days notice [1]."
+      };
+      yield { done: true, usage: { input_tokens: 200, output_tokens: 30, reasoning_tokens: 0 } };
+    });
+    const vRouter = new ProviderRouter({
+      llms: { gemini: multiCiteLlm, groq: null, cloudflare: null }
+    });
+    await seedSampleDoc(vRouter, "s_verify");
+    const vEvents = await collectQuery(
+      vRouter,
+      "How long are snapshots retained and what is termination notice?",
+      { sessionId: "s_verify" }
+    );
+    const verifyEv = vEvents.find((e) => e.type === "verify");
+    expect(verifyEv && verifyEv.type === "verify" && verifyEv.checks.length).toBe(1);
+    expect(verifyEv && verifyEv.type === "verify" && verifyEv.checks[0]?.weak).toBe(false);
+  });
 });

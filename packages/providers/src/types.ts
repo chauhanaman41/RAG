@@ -25,6 +25,7 @@ export interface DocumentMeta {
   chunk_count: number;
   total_tokens: number;
   workspace_ids: string[];
+  status?: "indexing" | "ready" | "partial";
   created_at: string;
 }
 

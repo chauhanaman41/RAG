@@ -1,22 +1,63 @@
 "use client";
 
 import { useEffect, useRef, useState } from "react";
+import { FileText } from "lucide-react";
 import type { RetrievedSource } from "@inkwell/core";
 import { getOriginalFile } from "@/lib/idb";
+
+function buildSmartExcerpt(source: RetrievedSource, expanded: boolean) {
+  const text = source.text;
+  if (expanded || text.length <= 280) {
+    return {
+      prefixEllipsis: false,
+      suffixEllipsis: false,
+      before: text.slice(0, source.highlight_start),
+      match: text.slice(source.highlight_start, source.highlight_end),
+      after: text.slice(source.highlight_end)
+    };
+  }
+
+  // Center a ~260-char snippet window around the best-matching sentence span
+  const winStart = Math.max(0, source.highlight_start - 60);
+  const winEnd = Math.min(text.length, Math.max(source.highlight_end + 80, winStart + 260));
+  const sliceBefore = text.slice(winStart, source.highlight_start);
+  const sliceMatch = text.slice(source.highlight_start, Math.min(winEnd, source.highlight_end));
+  const sliceAfter = text.slice(Math.min(winEnd, source.highlight_end), winEnd);
+
+  return {
+    prefixEllipsis: winStart > 0,
+    suffixEllipsis: winEnd < text.length,
+    before: sliceBefore,
+    match: sliceMatch,
+    after: sliceAfter
+  };
+}
 
 export function SourcesPanel({
   sources,
   unreranked,
   selectedSource,
+  pulsedIndex,
   onSelectSource
 }: {
   sources: RetrievedSource[];
   unreranked: boolean;
   selectedSource: RetrievedSource | null;
+  pulsedIndex: number | null;
   onSelectSource: (s: RetrievedSource | null) => void;
 }) {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const cardRefs = useRef<Map<number, HTMLLIElement>>(new Map());
+  const [expandedChunks, setExpandedChunks] = useState<Set<string>>(new Set());
   const [pdfNotice, setPdfNotice] = useState<string>("");
+
+  useEffect(() => {
+    if (pulsedIndex === null) return;
+    const el = cardRefs.current.get(pulsedIndex);
+    if (el && typeof el.scrollIntoView === "function") {
+      el.scrollIntoView({ behavior: "smooth", block: "nearest" });
+    }
+  }, [pulsedIndex]);
 
   useEffect(() => {
     let cancelled = false;
@@ -26,7 +67,7 @@ export function SourcesPanel({
       if (!canvas || !selectedSource || !selectedSource.page) return;
       const orig = await getOriginalFile(selectedSource.doc_id);
       if (!orig || !orig.name.toLowerCase().endsWith(".pdf")) {
-        if (!cancelled) setPdfNotice("Original PDF not found in browser IndexedDB for this session.");
+        if (!cancelled) setPdfNotice("Original PDF not stored in browser IndexedDB for this session.");
         return;
       }
       try {
@@ -44,9 +85,9 @@ export function SourcesPanel({
         canvas.height = viewport.height;
         await page.render({ canvasContext: ctx, viewport }).promise;
         if (selectedSource.bbox && !cancelled) {
-          ctx.strokeStyle = "#d97706";
+          ctx.strokeStyle = "#D97706";
           ctx.lineWidth = 3;
-          ctx.fillStyle = "rgba(254, 240, 138, 0.35)";
+          ctx.fillStyle = "rgba(254, 243, 199, 0.45)";
           const bx = selectedSource.bbox.x * viewport.width;
           const by = selectedSource.bbox.y * viewport.height;
           const bw = selectedSource.bbox.w * viewport.width;
@@ -65,55 +106,100 @@ export function SourcesPanel({
   }, [selectedSource]);
 
   return (
-    <section className="card" aria-label="Retrieved sources" style={{ marginTop: 14 }}>
-      <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
-        <h2 style={{ margin: 0, fontSize: "1.05rem" }}>
-          Sources ({sources.length}){unreranked ? " — Unreranked (Rung 3)" : ""}
+    <section aria-label="Retrieved sources">
+      <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8, marginBottom: 10 }}>
+        <h2 style={{ margin: 0, fontSize: "0.96rem" }}>
+          Sources ({sources.length}){unreranked ? " · Unreranked (Rung 3)" : ""}
         </h2>
       </div>
 
       {sources.length === 0 ? (
-        <p className="muted" style={{ marginBottom: 0 }}>No sources retrieved yet.</p>
+        <div className="info-box muted">No sources retrieved yet. Ask a question to inspect matched passages.</div>
       ) : (
-        <ul style={{ listStyle: "none", padding: 0, margin: "10px 0 0", display: "grid", gap: 10 }}>
-          {sources.map((s) => (
-            <li
-              key={s.chunk_id}
-              className="card"
-              style={{
-                background:
-                  selectedSource?.chunk_id === s.chunk_id ? "var(--accent-soft)" : "var(--surface-alt)"
-              }}
-            >
-              <div style={{ display: "flex", justifyContent: "space-between", gap: 8, alignItems: "center", flexWrap: "wrap" }}>
-                <strong>
-                  [{s.index}] {s.doc_title}
-                  {s.heading_path.length ? ` — ${s.heading_path.join(" / ")}` : ""}
-                </strong>
-                <div className="pill-row">
-                  <span className="muted" title="Why this source">
-                    Why: {s.why ?? `score=${s.score.toFixed(2)}`}
+        <ul style={{ listStyle: "none", padding: 0, margin: 0, display: "grid", gap: 10 }}>
+          {sources.map((s) => {
+            const isExpanded = expandedChunks.has(s.chunk_id);
+            const excerpt = buildSmartExcerpt(s, isExpanded);
+            const isNeighbor = s.match_type === "neighbor";
+            const badgeText = isNeighbor
+              ? s.expanded_from
+                ? `Expanded from [${s.expanded_from}]`
+                : "Context neighbor"
+              : s.rerank_score !== null
+                ? `Match ${(s.rerank_score * 100).toFixed(0)}%`
+                : s.why ?? "Retrieved";
+
+            return (
+              <li
+                key={s.chunk_id}
+                ref={(el) => {
+                  if (el) cardRefs.current.set(s.index, el);
+                  else cardRefs.current.delete(s.index);
+                }}
+                className={`card ${pulsedIndex === s.index ? "source-pulse" : ""}`}
+                style={{
+                  padding: 12,
+                  background: selectedSource?.chunk_id === s.chunk_id ? "var(--accent-soft)" : "var(--surface)"
+                }}
+              >
+                <div style={{ display: "flex", justifyContent: "space-between", alignItems: "flex-start", gap: 8 }}>
+                  <div style={{ minWidth: 0 }}>
+                    <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+                      <span className="badge mono">[{s.index}]</span>
+                      <FileText size={14} aria-hidden="true" style={{ color: "var(--ink-muted)" }} />
+                      <strong style={{ fontSize: "0.88rem" }}>{s.doc_title}</strong>
+                      {s.page && <span className="muted">p. {s.page}</span>}
+                    </div>
+                    {s.heading_path.length > 0 && (
+                      <div className="muted" style={{ fontSize: "0.78rem", marginTop: 2 }}>
+                        {s.heading_path.join(" / ")}
+                      </div>
+                    )}
+                  </div>
+
+                  <span className="badge" title={s.why}>
+                    {badgeText}
                   </span>
+                </div>
+
+                <p style={{ margin: "8px 0 0", fontSize: "0.86rem", color: "var(--ink-secondary)", lineHeight: 1.5 }}>
+                  {excerpt.prefixEllipsis ? "…" : ""}
+                  {excerpt.before}
+                  {excerpt.match && <mark className="highlight-span">{excerpt.match}</mark>}
+                  {excerpt.after}
+                  {excerpt.suffixEllipsis ? "…" : ""}
+                </p>
+
+                <div className="pill-row" style={{ marginTop: 8 }}>
+                  {s.text.length > 280 && (
+                    <button
+                      type="button"
+                      className="btn"
+                      style={{ minHeight: 36, padding: "4px 10px", fontSize: "0.78rem" }}
+                      onClick={() =>
+                        setExpandedChunks((prev) => {
+                          const next = new Set(prev);
+                          if (isExpanded) next.delete(s.chunk_id);
+                          else next.add(s.chunk_id);
+                          return next;
+                        })
+                      }
+                    >
+                      {isExpanded ? "Show snippet" : "Show full chunk"}
+                    </button>
+                  )}
                   <button
                     type="button"
                     className="btn"
-                    onClick={() =>
-                      onSelectSource(selectedSource?.chunk_id === s.chunk_id ? null : s)
-                    }
+                    style={{ minHeight: 36, padding: "4px 10px", fontSize: "0.78rem" }}
+                    onClick={() => onSelectSource(selectedSource?.chunk_id === s.chunk_id ? null : s)}
                   >
-                    {selectedSource?.chunk_id === s.chunk_id ? "Hide" : "Inspect"}
+                    {selectedSource?.chunk_id === s.chunk_id ? "Hide inspect" : "Inspect"}
                   </button>
                 </div>
-              </div>
-              <p style={{ margin: "8px 0 0", fontSize: "0.9rem" }}>
-                {s.text.slice(0, s.highlight_start)}
-                <mark className="highlight-span">
-                  {s.text.slice(s.highlight_start, s.highlight_end)}
-                </mark>
-                {s.text.slice(s.highlight_end)}
-              </p>
-            </li>
-          ))}
+              </li>
+            );
+          })}
         </ul>
       )}
 

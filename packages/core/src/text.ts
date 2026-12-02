@@ -1,11 +1,87 @@
 import { stripControlChars } from "./schemas";
 
-export function normalizeText(text: string): string {
-  return stripControlChars(text)
+const NOISE_SYMBOL_RE = /[~|!;^@#$%&*+=<>\\/`{}\[\]]/g;
+
+/**
+ * Cleans PDF/OCR-extracted text before chunking:
+ * 1. Unicode NFKC normalization + strip null bytes & control chars.
+ * 2. Rejoins soft-hyphenated line breaks (e.g. "col- lected" -> "collected").
+ * 3. Drops OCR gibberish lines (>40% noise symbols over 30+ chars, preserving Markdown tables).
+ * 4. Collapses excessive whitespace.
+ */
+export function cleanExtractedText(raw: string): string {
+  const nfkc = stripControlChars(raw.normalize("NFKC")).replace(/\u0000/g, "");
+  const dehyphenated = nfkc
     .replace(/\r\n/g, "\n")
-    .replace(/[ \t]+\n/g, "\n")
+    .replace(/\b([a-zA-Z]{2,})-\s+([a-zA-Z]{2,})\b/g, "$1$2");
+
+  const keptLines = dehyphenated
+    .split("\n")
+    .map((line) => line.replace(/[ \t]{2,}/g, " ").trimEnd())
+    .filter((line) => {
+      const trimmed = line.trim();
+      if (!trimmed) return true;
+      // Preserve valid Markdown pipe tables
+      if (/^\|.+\|$/.test(trimmed)) return true;
+      if (trimmed.length >= 30) {
+        const noiseCount = (trimmed.match(NOISE_SYMBOL_RE) ?? []).length;
+        if (noiseCount / trimmed.length > 0.4) return false;
+      }
+      return true;
+    });
+
+  return keptLines
+    .join("\n")
     .replace(/\n{3,}/g, "\n\n")
     .trim();
+}
+
+export function normalizeText(text: string): string {
+  return cleanExtractedText(text);
+}
+
+export function capEmbeddingText(text: string, maxChars = 2000, maxTokens = 512): string {
+  let out = text.trim();
+  if (out.length > maxChars) {
+    out = out.slice(0, maxChars).trimEnd();
+  }
+  while (estimateTokens(out) > maxTokens && out.length > 64) {
+    out = out.slice(0, Math.floor(out.length * 0.85)).trimEnd();
+  }
+  return out;
+}
+
+/**
+ * Converts Markdown pipe table text into linearized natural-language rows
+ * for high-accuracy dense & cross-encoder scoring while keeping pipe tables for display.
+ */
+export function linearizeTableText(tableText: string): string {
+  const lines = tableText
+    .split("\n")
+    .map((l) => l.trim())
+    .filter((l) => l.includes("|"));
+  if (lines.length < 2) return tableText;
+
+  const parseRow = (line: string) =>
+    line
+      .replace(/^\|/, "")
+      .replace(/\|$/, "")
+      .split("|")
+      .map((c) => c.trim());
+
+  const headers = parseRow(lines[0]!);
+  const dataLines = lines.slice(1).filter((l) => !/^\|?[\s:-]+(?:\|[\s:-]+)*\|?$/.test(l));
+  if (headers.length === 0 || dataLines.length === 0) return tableText;
+
+  return dataLines
+    .map((line, rIdx) => {
+      const cells = parseRow(line);
+      const pairs = headers
+        .map((h, cIdx) => `${h || `Col ${cIdx + 1}`} = ${cells[cIdx] ?? ""}`)
+        .filter((p) => !p.endsWith("= "));
+      return `Row ${rIdx + 1}: ${pairs.join(", ")}.`;
+    })
+    .join("\n");
 }
 
 export function normalizeQuery(q: string): string {

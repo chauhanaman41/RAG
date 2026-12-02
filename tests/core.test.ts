@@ -6,6 +6,7 @@ import {
   calculateShadowCostUsd,
   chunkDocument,
   clampThresholds,
+  cleanExtractedText,
   createSignedSessionToken,
   detectTemplate,
   encodeSparseBm25,
@@ -21,9 +22,12 @@ import {
   resolveIpCeilings,
   rrfFuse,
   sparseDotScore,
+  stripStreamingFences,
+  toRetrievedSources,
   validateProviderRegister,
   validateVizGrounding,
-  verifySignedSessionToken
+  verifySignedSessionToken,
+  type CandidateChunk
 } from "@inkwell/core";
 
 describe("@inkwell/core", () => {
@@ -189,7 +193,8 @@ describe("@inkwell/core", () => {
         rrf_score: 0.03,
         rerank_score: 0.9,
         highlight_start: 0,
-        highlight_end: 20
+        highlight_end: 20,
+        match_type: "retrieved" as const
       }
     ];
 
@@ -270,5 +275,74 @@ describe("@inkwell/core", () => {
     ]);
     expect(usd).toBeGreaterThan(0);
     expect(getConfig().pricing.actual_cost_usd).toBe(0);
+  });
+
+  it("cleans PDF soft-hyphens & OCR gibberish while keeping valid Markdown tables and linearizing table embeddings", () => {
+    const dirty = [
+      "The pho- tograph was col- lected from a lan- guage corpus.\u0000",
+      "~~~|||;;;^^^!!!@@@###$$$%%%&&&***~~~|||",
+      "| Line | On-Time % |",
+      "| --- | --- |",
+      "| Valley Shuttle | 96.5 |"
+    ].join("\n");
+
+    const cleaned = cleanExtractedText(dirty);
+    expect(cleaned).toContain("photograph");
+    expect(cleaned).toContain("collected");
+    expect(cleaned).toContain("language");
+    expect(cleaned).not.toContain("~~~|||");
+    expect(cleaned).toContain("| Valley Shuttle | 96.5 |");
+
+    const tableOut = chunkDocument({
+      docId: "t1",
+      docTitle: "Transit Metrics",
+      docHash: "d".repeat(64),
+      template: "table",
+      text: "| Line | On-Time % |\n| --- | --- |\n| Valley Shuttle | 96.5 |"
+    });
+    expect(tableOut.chunks[0]!.text).toContain("| Valley Shuttle | 96.5 |");
+    expect(tableOut.chunks[0]!.contextual_text).toContain("Row 1: Line = Valley Shuttle, On-Time % = 96.5.");
+  });
+
+  it("suppresses streaming viz/json fences and verifies only sentences with [n] citations", () => {
+    const streaming = "Here is a summary intro.\n\nRevenue grew to $450k [1].\n```viz\n{\"type\":\"bar\"";
+    const s = stripStreamingFences(streaming);
+    expect(s.sketchingViz).toBe(true);
+    expect(s.prose).not.toContain("```viz");
+    expect(s.prose).not.toContain("\"type\"");
+
+    const parsed = parseAnswerOutput(`${streaming},"title":"Rev","items":[{"label":"A","value":1},{"label":"B","value":2}]}\n\`\`\`\n\`\`\``);
+    expect(parsed.markdown).not.toContain("```");
+    expect(parsed.viz?.type).toBe("bar");
+
+    const cited = extractCitedSentences(
+      "Welcome to the overview without citations. Next, uptime reached 99.4% [1]. Costs stayed flat [2]."
+    );
+    expect(cited.length).toBe(2);
+    expect(cited.every((c) => c.citations.length > 0)).toBe(true);
+  });
+
+  it("marks neighbor-expanded chunks with match_type='neighbor' and avoids dense=0.00", () => {
+    const base = {
+      doc_id: "d1",
+      doc_title: "Doc",
+      doc_hash: "e".repeat(64),
+      workspace_ids: ["default"],
+      kind: "chunk" as const,
+      token_count: 100,
+      heading_path: [],
+      keywords: [],
+      entities: []
+    };
+    const c1: CandidateChunk = { ...base, chunk_id: "c1", text: "Primary hit text.", contextual_text: "Primary", prev_id: null, next_id: "c2", dense_score: 0.85, rerank_score: 0.78 };
+    const c2: CandidateChunk = { ...base, chunk_id: "c2", text: "Adjacent neighbor context.", contextual_text: "Neighbor", prev_id: "c1", next_id: null };
+    const expanded = expandNeighbors([c1], new Map<string, CandidateChunk>([["c1", c1], ["c2", c2]]), 3500, 1);
+    const sources = toRetrievedSources(expanded, "primary hit");
+
+    expect(sources[0]!.match_type).toBe("retrieved");
+    expect(sources[1]!.match_type).toBe("neighbor");
+    expect(sources[1]!.expanded_from).toBe(1);
+    expect(sources[1]!.why).toBe("Expanded from [1]");
+    expect(sources[1]!.why).not.toContain("dense=0.00");
   });
 });

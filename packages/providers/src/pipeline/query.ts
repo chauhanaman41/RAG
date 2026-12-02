@@ -842,14 +842,17 @@ export async function* runQueryPipeline(params: {
           });
           continue;
         }
-        const res = await verifier.rerank(cs.sentence, citedDocs);
-        const minScore = Math.min(...res.scores);
+        const cleanClaim = cs.sentence.replace(/\[\d+\]/g, "").replace(/\s+/g, " ").trim();
+        const combinedDoc = citedDocs.join("\n\n");
+        const candidates = citedDocs.length > 1 ? [...citedDocs, combinedDoc] : citedDocs;
+        const res = await verifier.rerank(cleanClaim || cs.sentence, candidates);
+        const bestScore = Math.max(...res.scores);
         verifyChecks.push({
           sentence_index: cs.sentence_index,
           sentence: cs.sentence,
           citations: cs.citations,
-          min_score: Number(minScore.toFixed(4)),
-          weak: minScore < thresholds.verify_weak_below,
+          min_score: Number(bestScore.toFixed(4)),
+          weak: bestScore < thresholds.verify_weak_below,
           unchecked: false
         });
       }

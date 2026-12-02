@@ -273,6 +273,8 @@ export interface RetrievedSource {
   rerank_score: number | null;
   highlight_start: number;
   highlight_end: number;
+  match_type: "retrieved" | "neighbor";
+  expanded_from?: number;
   pinned?: boolean;
   why?: string;
 }

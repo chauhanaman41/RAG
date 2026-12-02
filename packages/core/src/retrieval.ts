@@ -24,6 +24,8 @@ export interface CandidateChunk {
   sparse_score?: number;
   rrf_score?: number;
   rerank_score?: number | null;
+  match_type?: "retrieved" | "neighbor";
+  expanded_from_id?: string;
 }
 
 export function cosineSimilarity(a: number[], b: number[]): number {
@@ -189,21 +191,29 @@ export function expandNeighbors(
   const seen = new Set<string>();
   let usedTokens = 0;
 
-  const tryAdd = (c: CandidateChunk | undefined) => {
+  const tryAdd = (
+    c: CandidateChunk | undefined,
+    matchType: "retrieved" | "neighbor",
+    expandedFromId?: string
+  ) => {
     if (!c || seen.has(c.chunk_id)) return false;
     const tok = c.token_count || estimateTokens(c.text);
     if (usedTokens + tok > maxContextTokens && result.length > 0) return false;
     seen.add(c.chunk_id);
-    result.push(c);
+    result.push({
+      ...c,
+      match_type: c.match_type ?? matchType,
+      expanded_from_id: c.expanded_from_id ?? expandedFromId
+    });
     usedTokens += tok;
     return true;
   };
 
   topChunks.forEach((chunk, idx) => {
-    tryAdd(chunk);
+    tryAdd(chunk, "retrieved");
     if (idx < expandTopK) {
-      if (chunk.prev_id) tryAdd(neighborLookup.get(chunk.prev_id));
-      if (chunk.next_id) tryAdd(neighborLookup.get(chunk.next_id));
+      if (chunk.prev_id) tryAdd(neighborLookup.get(chunk.prev_id), "neighbor", chunk.chunk_id);
+      if (chunk.next_id) tryAdd(neighborLookup.get(chunk.next_id), "neighbor", chunk.chunk_id);
     }
   });
 
@@ -244,16 +254,32 @@ export function toRetrievedSources(
   query: string,
   pinnedIds: Set<string> = new Set()
 ): RetrievedSource[] {
+  const indexByChunkId = new Map<string, number>();
+  chunks.forEach((c, idx) => indexByChunkId.set(c.chunk_id, idx + 1));
+
   return chunks.map((c, idx) => {
     const span = findBestSpan(c.text, query);
+    const matchType = c.match_type ?? "retrieved";
+    const expandedFrom = c.expanded_from_id
+      ? indexByChunkId.get(c.expanded_from_id)
+      : undefined;
     const score = c.rerank_score ?? c.dense_score ?? c.rrf_score ?? 0;
     const whyParts: string[] = [];
-    if (pinnedIds.has(c.chunk_id) || pinnedIds.has(c.doc_id)) whyParts.push("pinned");
-    if (c.rerank_score !== undefined && c.rerank_score !== null) {
-      whyParts.push(`rerank=${c.rerank_score.toFixed(2)}`);
+
+    if (matchType === "neighbor") {
+      whyParts.push(expandedFrom ? `Expanded from [${expandedFrom}]` : "Context neighbor");
+    } else {
+      if (pinnedIds.has(c.chunk_id) || pinnedIds.has(c.doc_id)) whyParts.push("pinned");
+      if (c.rerank_score !== undefined && c.rerank_score !== null) {
+        whyParts.push(`rerank=${c.rerank_score.toFixed(2)}`);
+      }
+      if (c.dense_score !== undefined && c.dense_score > 0) {
+        whyParts.push(`dense=${c.dense_score.toFixed(2)}`);
+      }
+      if (c.sparse_score !== undefined && c.sparse_score > 0) {
+        whyParts.push(`bm25=${c.sparse_score.toFixed(2)}`);
+      }
     }
-    if (c.dense_score !== undefined) whyParts.push(`dense=${c.dense_score.toFixed(2)}`);
-    if (c.sparse_score !== undefined) whyParts.push(`bm25=${c.sparse_score.toFixed(2)}`);
 
     return {
       index: idx + 1,
@@ -271,8 +297,10 @@ export function toRetrievedSources(
       rerank_score: c.rerank_score ?? null,
       highlight_start: span.start,
       highlight_end: span.end,
+      match_type: matchType,
+      expanded_from: expandedFrom,
       pinned: pinnedIds.has(c.chunk_id) || pinnedIds.has(c.doc_id),
-      why: whyParts.join(", ") || "retrieved"
+      why: whyParts.join(", ") || (matchType === "neighbor" ? "Context neighbor" : "retrieved")
     };
   });
 }

@@ -1,4 +1,4 @@
-import type { ParsedBlock } from "@inkwell/core";
+import { cleanExtractedText, type ParsedBlock } from "@inkwell/core";
 
 export interface ParsedFileResult {
   title: string;
@@ -36,7 +36,8 @@ export async function parseBrowserFile(file: File): Promise<ParsedFileResult> {
         });
       }
 
-      const text = lines.map((l) => l.str).join(" ").replace(/\s+/g, " ").trim();
+      const rawText = lines.map((l) => l.str).join(" ");
+      const text = cleanExtractedText(rawText);
       if (text) {
         pageTexts.push(text);
         const first = lines[0];

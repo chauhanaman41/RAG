@@ -32,6 +32,33 @@ export function extractCitedIndices(markdown: string): number[] {
 }
 
 /**
+ * Strips fenced `viz` / `json` blocks and any unclosed streaming tail so raw JSON never flashes in UI.
+ */
+export function stripStreamingFences(rawText: string): {
+  prose: string;
+  sketchingViz: boolean;
+} {
+  let text = rawText.replace(/```(?:viz|json)\s*[\s\S]*?```/gi, "");
+  let sketchingViz = false;
+
+  const openFence = text.match(/```(?:viz|json)\b[\s\S]*$/i);
+  if (openFence && openFence.index !== undefined) {
+    sketchingViz = /^```viz\b/i.test(openFence[0]);
+    text = text.slice(0, openFence.index);
+  } else {
+    const trailingJson = text.match(/\{\s*"(?:answerable|type)"\s*:[\s\S]*$/);
+    if (trailingJson && trailingJson.index !== undefined) {
+      sketchingViz = /"type"\s*:/.test(trailingJson[0]);
+      text = text.slice(0, trailingJson.index);
+    }
+  }
+
+  // Strip stray trailing backtick remnants
+  text = text.replace(/`{1,3}\s*$/, "").trim();
+  return { prose: text, sketchingViz };
+}
+
+/**
  * Resilient parser for LLM outputs containing Markdown + optional ```viz JSON + trailing ```json meta.
  */
 export function parseAnswerOutput(rawText: string): ParsedAnswer {
@@ -47,12 +74,21 @@ export function parseAnswerOutput(rawText: string): ParsedAnswer {
     const lang = (match[1] ?? "").toLowerCase();
     const body = (match[2] ?? "").trim();
     const parsed = tryParseJson(body);
-    if (!parsed || typeof parsed !== "object") continue;
+    if (!parsed || typeof parsed !== "object") {
+      if (lang === "viz" || lang === "json") {
+        removals.push({ start: match.index ?? 0, end: (match.index ?? 0) + match[0].length });
+      }
+      continue;
+    }
 
     if (lang === "viz" || "type" in (parsed as Record<string, unknown>)) {
       const vRes = VizSpecSchema.safeParse(parsed);
       if (vRes.success && !viz) {
         viz = vRes.data;
+        removals.push({ start: match.index ?? 0, end: (match.index ?? 0) + match[0].length });
+        continue;
+      }
+      if (lang === "viz") {
         removals.push({ start: match.index ?? 0, end: (match.index ?? 0) + match[0].length });
         continue;
       }
@@ -76,18 +112,19 @@ export function parseAnswerOutput(rawText: string): ParsedAnswer {
     }
     stripped += working.slice(cursor);
     working = stripped.trim();
-  } else {
-    // Also handle unfenced trailing JSON line if present
-    const trailingMatch = working.match(/(\{\s*"answerable"\s*:[\s\S]*\})\s*$/);
-    if (trailingMatch && trailingMatch[1]) {
-      const parsed = tryParseJson(trailingMatch[1]);
-      const mRes = AnswerMetaSchema.safeParse(parsed);
-      if (mRes.success) {
-        meta = mRes.data;
-        working = working.slice(0, trailingMatch.index).trim();
-      }
+  }
+
+  // Strip any unclosed viz/json fences or unfenced trailing meta JSON
+  const trailingMatch = working.match(/(\{\s*"answerable"\s*:[\s\S]*\})\s*$/);
+  if (trailingMatch && trailingMatch[1]) {
+    const parsed = tryParseJson(trailingMatch[1]);
+    const mRes = AnswerMetaSchema.safeParse(parsed);
+    if (mRes.success) {
+      meta = mRes.data;
+      working = working.slice(0, trailingMatch.index).trim();
     }
   }
+  working = stripStreamingFences(working).prose;
 
   // Detect refusal language if meta didn't explicitly flag no-answer
   if (
@@ -191,7 +228,7 @@ export interface CitedSentence {
 
 export function extractCitedSentences(markdown: string): CitedSentence[] {
   const sentences = markdown
-    .split(/(?<=[.!?])\s+/)
+    .split(/(?<=[.!?])\s+|\n+/)
     .map((s) => s.trim())
     .filter(Boolean);
 

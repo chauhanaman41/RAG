@@ -22,6 +22,7 @@ interface ExpertToolsProps {
     b: { label: string; ms: number; calls: number; topScore: number };
   } | null;
   onChunksChanged: () => Promise<void>;
+  activeTab: "timing" | "lab" | "chunks" | "status";
 }
 
 export function ExpertTools({
@@ -31,10 +32,11 @@ export function ExpertTools({
   onChangeLab,
   onRunCompare,
   compareResult,
-  onChunksChanged
+  onChunksChanged,
+  activeTab
 }: ExpertToolsProps) {
-  const [tab, setTab] = useState<"timing" | "lab" | "chunks" | "status">("timing");
   const [chunks, setChunks] = useState<CandidateChunk[]>([]);
+  const [loadedWs, setLoadedWs] = useState<string | null>(null);
   const [editingId, setEditingId] = useState<string | null>(null);
   const [editDraft, setEditDraft] = useState("");
   const [testQuery, setTestQuery] = useState("");
@@ -50,8 +52,13 @@ export function ExpertTools({
     if (res.ok) {
       const json = (await res.json()) as { chunks: CandidateChunk[] };
       setChunks(json.chunks);
+      setLoadedWs(workspaceId);
     }
   };
+
+  if (activeTab === "chunks" && loadedWs !== workspaceId) {
+    void loadChunks();
+  }
 
   const runTestRetrieval = async () => {
     if (!testQuery.trim()) return;
@@ -94,98 +101,58 @@ export function ExpertTools({
     if (res.ok) setProviderStatus(await res.json());
   };
 
+  if (activeTab === "status" && !providerStatus) {
+    void loadStatus();
+  }
+
   const totalInput = queryState.usage.reduce((a, u) => a + u.input_tokens, 0);
   const totalOutput = queryState.usage.reduce((a, u) => a + u.output_tokens, 0);
   const totalReasoning = queryState.usage.reduce((a, u) => a + u.reasoning_tokens, 0);
   const totalNeurons = queryState.usage.reduce((a, u) => a + u.neurons_used, 0);
 
   return (
-    <section className="card" style={{ marginTop: 16 }} aria-label="Expert tools">
-      <div className="pill-row" role="tablist" aria-label="Expert panels">
-        <button
-          type="button"
-          role="tab"
-          aria-selected={tab === "timing"}
-          className={`btn ${tab === "timing" ? "btn-primary" : ""}`}
-          onClick={() => setTab("timing")}
-        >
-          Timing &amp; Cost
-        </button>
-        <button
-          type="button"
-          role="tab"
-          aria-selected={tab === "lab"}
-          className={`btn ${tab === "lab" ? "btn-primary" : ""}`}
-          onClick={() => setTab("lab")}
-        >
-          Lab &amp; Compare
-        </button>
-        <button
-          type="button"
-          role="tab"
-          aria-selected={tab === "chunks"}
-          className={`btn ${tab === "chunks" ? "btn-primary" : ""}`}
-          onClick={() => {
-            setTab("chunks");
-            void loadChunks();
-          }}
-        >
-          Chunk Inspector
-        </button>
-        <button
-          type="button"
-          role="tab"
-          aria-selected={tab === "status"}
-          className={`btn ${tab === "status" ? "btn-primary" : ""}`}
-          onClick={() => {
-            setTab("status");
-            void loadStatus();
-          }}
-        >
-          System Status
-        </button>
-      </div>
-
-      {tab === "timing" && (
-        <div style={{ marginTop: 12 }}>
-          <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(150px, 1fr))", gap: 10 }}>
-            <div className="card" style={{ background: "var(--surface-alt)" }}>
+    <section aria-label="Expert tools" style={{ display: "grid", gap: 12 }}>
+      {activeTab === "timing" && (
+        <div style={{ display: "grid", gap: 10 }}>
+          <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 8 }}>
+            <div className="info-box">
               <div className="muted">Actual Cost</div>
-              <strong>${(queryState.done?.actual_cost_usd ?? 0).toFixed(2)}</strong>
+              <strong className="mono">${(queryState.done?.actual_cost_usd ?? 0).toFixed(2)}</strong>
             </div>
-            <div className="card" style={{ background: "var(--surface-alt)" }}>
+            <div className="info-box">
               <div className="muted">Shadow Cost</div>
-              <strong>${(queryState.done?.shadow_cost_usd ?? 0).toFixed(6)}</strong>
+              <strong className="mono">${(queryState.done?.shadow_cost_usd ?? 0).toFixed(6)}</strong>
             </div>
-            <div className="card" style={{ background: "var(--surface-alt)" }}>
+            <div className="info-box">
               <div className="muted">LLM Calls (G8)</div>
-              <strong>{queryState.done?.llm_calls_used ?? 0}</strong>
+              <strong className="mono">{queryState.done?.llm_calls_used ?? 0}</strong>
             </div>
-            <div className="card" style={{ background: "var(--surface-alt)" }}>
-              <div className="muted">Tokens (In / Out / Reason)</div>
-              <strong>{totalInput} / {totalOutput} / {totalReasoning}</strong>
-            </div>
-            <div className="card" style={{ background: "var(--surface-alt)" }}>
-              <div className="muted">Neurons / TTFT / Total</div>
-              <strong>
-                {totalNeurons}n / {queryState.done?.ttft_ms ?? "-"}ms / {queryState.done?.total_ms ?? "-"}ms
-              </strong>
+            <div className="info-box">
+              <div className="muted">Neurons / TTFT</div>
+              <strong className="mono">{totalNeurons}n / {queryState.done?.ttft_ms ?? "-"}ms</strong>
             </div>
           </div>
 
+          <div className="info-box">
+            <div className="muted">Tokens (Input / Output / Reasoning)</div>
+            <strong className="mono">{totalInput} / {totalOutput} / {totalReasoning}</strong>
+          </div>
+
           {queryState.stages.length > 0 && (
-            <div style={{ marginTop: 12 }}>
-              <div className="muted" style={{ marginBottom: 6 }}>Stage Waterfall</div>
+            <div className="card">
+              <div className="muted" style={{ marginBottom: 8 }}>Stage Waterfall</div>
               {queryState.stages.map((st) => {
                 const maxMs = Math.max(...queryState.stages.map((s) => s.ms ?? 1), 1);
                 const pct = Math.max(8, Math.round(((st.ms ?? 10) / maxMs) * 100));
                 return (
                   <div key={st.stage} style={{ display: "flex", alignItems: "center", gap: 8, marginBottom: 6 }}>
-                    <span style={{ width: 90, fontSize: "0.85rem" }}>{st.stage}</span>
-                    <div style={{ flex: 1, background: "var(--surface-alt)", borderRadius: 6, height: 14 }}>
+                    <span style={{ width: 76, fontSize: "0.8rem" }}>{st.stage}</span>
+                    <div style={{ flex: 1, background: "var(--surface-alt)", borderRadius: 6, height: 10 }}>
                       <div style={{ width: `${pct}%`, background: "var(--accent)", height: "100%", borderRadius: 6 }} />
                     </div>
-                    <span className="muted" style={{ width: 65, textAlign: "right" }}>{st.ms ?? "..."}ms</span>
+                    <span className="mono muted" style={{ width: 58, textAlign: "right", fontSize: "0.78rem" }}>
+                      {st.ms ?? "..."}ms
+                    </span>
                   </div>
                 );
               })}
@@ -194,11 +161,11 @@ export function ExpertTools({
         </div>
       )}
 
-      {tab === "lab" && (
-        <div style={{ marginTop: 12, display: "grid", gap: 12 }}>
-          <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(220px, 1fr))", gap: 12 }}>
+      {activeTab === "lab" && (
+        <div style={{ display: "grid", gap: 12 }}>
+          <div className="card" style={{ display: "grid", gap: 10 }}>
             <label>
-              <span className="muted">refuse_below: {(labParams.refuse_below ?? 0.25).toFixed(2)}</span>
+              <span className="muted">refuse_below: <span className="mono">{(labParams.refuse_below ?? 0.25).toFixed(2)}</span></span>
               <input
                 type="range"
                 min="0.05"
@@ -210,7 +177,7 @@ export function ExpertTools({
               />
             </label>
             <label>
-              <span className="muted">MMR lambda: {(labParams.mmr_lambda ?? 0.7).toFixed(2)}</span>
+              <span className="muted">MMR lambda: <span className="mono">{(labParams.mmr_lambda ?? 0.7).toFixed(2)}</span></span>
               <input
                 type="range"
                 min="0.1"
@@ -222,7 +189,7 @@ export function ExpertTools({
               />
             </label>
             <label>
-              <span className="muted">Top-k rerank keep: {labParams.rerank_keep ?? 6}</span>
+              <span className="muted">Top-k rerank keep: <span className="mono">{labParams.rerank_keep ?? 6}</span></span>
               <input
                 type="range"
                 min="2"
@@ -234,7 +201,7 @@ export function ExpertTools({
               />
             </label>
             <label>
-              <span className="muted">Rung 3 dense_refuse_below: {(labParams.dense_refuse_below ?? 0.42).toFixed(2)}</span>
+              <span className="muted">Rung 3 dense_refuse_below: <span className="mono">{(labParams.dense_refuse_below ?? 0.42).toFixed(2)}</span></span>
               <input
                 type="range"
                 min="0.10"
@@ -247,43 +214,43 @@ export function ExpertTools({
             </label>
           </div>
 
-          <div className="card" style={{ background: "var(--surface-alt)" }}>
-            <strong>Compare Presets (Slope Chart)</strong>
+          <div className="card">
+            <strong style={{ fontSize: "0.9rem" }}>Compare Presets (Slope Chart)</strong>
             <div className="pill-row" style={{ marginTop: 8 }}>
               <select aria-label="Compare preset A" value={compareA} onChange={(e) => setCompareA(e.target.value as PresetId)} className="field" style={{ width: "auto" }}>
                 <option value="fast">Fast</option>
                 <option value="balanced">Balanced</option>
                 <option value="thorough">Thorough</option>
               </select>
-              <span>vs</span>
+              <span className="muted">vs</span>
               <select aria-label="Compare preset B" value={compareB} onChange={(e) => setCompareB(e.target.value as PresetId)} className="field" style={{ width: "auto" }}>
                 <option value="balanced">Balanced</option>
                 <option value="fast">Fast</option>
                 <option value="thorough">Thorough</option>
               </select>
               <button type="button" className="btn btn-primary" onClick={() => void onRunCompare(compareA, compareB)}>
-                Run Compare
+                Compare
               </button>
             </div>
             {compareResult && (
-              <svg viewBox="0 0 360 120" style={{ width: "100%", maxWidth: 360, marginTop: 10 }} role="img" aria-label="Compare slope chart">
-                <line x1="70" y1="20" x2="70" y2="100" stroke="#9ca3af" strokeWidth="1" />
-                <line x1="290" y1="20" x2="290" y2="100" stroke="#9ca3af" strokeWidth="1" />
+              <svg viewBox="0 0 320 110" style={{ width: "100%", maxWidth: 320, marginTop: 10 }} role="img" aria-label="Compare slope chart">
+                <line x1="65" y1="20" x2="65" y2="90" stroke="#9CA3AF" strokeWidth="1" />
+                <line x1="255" y1="20" x2="255" y2="90" stroke="#9CA3AF" strokeWidth="1" />
                 <line
-                  x1="70"
-                  y1={95 - Math.round(compareResult.a.topScore * 70)}
-                  x2="290"
-                  y2={95 - Math.round(compareResult.b.topScore * 70)}
-                  stroke="#1d4ed8"
+                  x1="65"
+                  y1={85 - Math.round(compareResult.a.topScore * 60)}
+                  x2="255"
+                  y2={85 - Math.round(compareResult.b.topScore * 60)}
+                  stroke="#2563EB"
                   strokeWidth="3"
                 />
-                <text x="65" y="16" textAnchor="end" fontSize="11">{compareResult.a.label}</text>
-                <text x="295" y="16" textAnchor="start" fontSize="11">{compareResult.b.label}</text>
-                <text x="65" y="112" textAnchor="end" fontSize="11">
-                  {compareResult.a.topScore.toFixed(2)} ({compareResult.a.ms}ms, {compareResult.a.calls}c)
+                <text x="60" y="15" textAnchor="end" fontSize="11">{compareResult.a.label}</text>
+                <text x="260" y="15" textAnchor="start" fontSize="11">{compareResult.b.label}</text>
+                <text x="60" y="104" textAnchor="end" fontSize="10">
+                  {compareResult.a.topScore.toFixed(2)} ({compareResult.a.ms}ms)
                 </text>
-                <text x="295" y="112" textAnchor="start" fontSize="11">
-                  {compareResult.b.topScore.toFixed(2)} ({compareResult.b.ms}ms, {compareResult.b.calls}c)
+                <text x="260" y="104" textAnchor="start" fontSize="10">
+                  {compareResult.b.topScore.toFixed(2)} ({compareResult.b.ms}ms)
                 </text>
               </svg>
             )}
@@ -291,30 +258,34 @@ export function ExpertTools({
         </div>
       )}
 
-      {tab === "chunks" && (
-        <div style={{ marginTop: 12, display: "grid", gap: 10 }}>
+      {activeTab === "chunks" && (
+        <div style={{ display: "grid", gap: 10 }}>
           <div className="pill-row">
             <input
               type="text"
               className="field"
-              style={{ flex: "1 1 220px" }}
+              style={{ flex: 1 }}
               placeholder="Test retrieval query without LLM..."
               aria-label="Test retrieval query"
               value={testQuery}
               onChange={(e) => setTestQuery(e.target.value)}
             />
             <button type="button" className="btn btn-primary" onClick={() => void runTestRetrieval()}>
-              Test Retrieval
+              Test
             </button>
           </div>
 
+          <button type="button" className="btn" onClick={() => void loadChunks()}>
+            Refresh Chunks
+          </button>
+
           {testResults.length > 0 && (
-            <div className="banner">
+            <div className="info-box">
               <strong>Top Retrieval Matches:</strong>
               <ul style={{ margin: "6px 0 0", paddingLeft: 18 }}>
                 {testResults.map((r) => (
                   <li key={r.chunk_id}>
-                    <code>{r.chunk_id}</code> ({r.why}): {r.text.slice(0, 120)}...
+                    <code className="mono">{r.chunk_id}</code> ({r.why}): {r.text.slice(0, 100)}…
                   </li>
                 ))}
               </ul>
@@ -349,18 +320,19 @@ export function ExpertTools({
                     })
                   }
                 >
-                  Re-chunk First Doc
+                  Re-chunk Doc
                 </button>
               </div>
 
               {chunks.map((c, idx) => (
-                <div key={c.chunk_id} className="card" style={{ background: "var(--surface-alt)" }}>
-                  <div style={{ display: "flex", justifyContent: "space-between", gap: 8, flexWrap: "wrap" }}>
-                    <strong>{c.chunk_id} ({c.token_count} tok)</strong>
+                <div key={c.chunk_id} className="card" style={{ padding: 10 }}>
+                  <div style={{ display: "flex", justifyContent: "space-between", gap: 6, flexWrap: "wrap", alignItems: "center" }}>
+                    <strong className="mono" style={{ fontSize: "0.8rem" }}>{c.chunk_id} ({c.token_count} tok)</strong>
                     <div className="pill-row">
                       <button
                         type="button"
                         className="btn"
+                        style={{ minHeight: 34, padding: "2px 8px", fontSize: "0.78rem" }}
                         onClick={() => {
                           setEditingId(c.chunk_id);
                           setEditDraft(c.text);
@@ -372,6 +344,7 @@ export function ExpertTools({
                         <button
                           type="button"
                           className="btn"
+                          style={{ minHeight: 34, padding: "2px 8px", fontSize: "0.78rem" }}
                           onClick={() =>
                             void patchChunk({
                               action: "merge",
@@ -380,13 +353,14 @@ export function ExpertTools({
                             })
                           }
                         >
-                          Merge Next
+                          Merge
                         </button>
                       )}
                       {c.text.length > 40 && (
                         <button
                           type="button"
                           className="btn"
+                          style={{ minHeight: 34, padding: "2px 8px", fontSize: "0.78rem" }}
                           onClick={() =>
                             void patchChunk({
                               action: "split",
@@ -398,7 +372,12 @@ export function ExpertTools({
                           Split
                         </button>
                       )}
-                      <button type="button" className="btn btn-danger" onClick={() => void deleteChunk(c.chunk_id)}>
+                      <button
+                        type="button"
+                        className="btn btn-danger"
+                        style={{ minHeight: 34, padding: "2px 8px", fontSize: "0.78rem" }}
+                        onClick={() => void deleteChunk(c.chunk_id)}
+                      >
                         Delete
                       </button>
                     </div>
@@ -417,7 +396,7 @@ export function ExpertTools({
                           className="btn btn-primary"
                           onClick={() => void patchChunk({ action: "edit", chunk_id: c.chunk_id, text: editDraft })}
                         >
-                          Save Chunk
+                          Save
                         </button>
                         <button type="button" className="btn" onClick={() => setEditingId(null)}>
                           Cancel
@@ -425,7 +404,9 @@ export function ExpertTools({
                       </div>
                     </div>
                   ) : (
-                    <p style={{ margin: "6px 0 0", fontSize: "0.88rem" }}>{c.text.slice(0, 260)}{c.text.length > 260 ? "..." : ""}</p>
+                    <p className="muted" style={{ margin: "6px 0 0", fontSize: "0.82rem" }}>
+                      {c.text.slice(0, 200)}{c.text.length > 200 ? "…" : ""}
+                    </p>
                   )}
                 </div>
               ))}
@@ -434,14 +415,14 @@ export function ExpertTools({
         </div>
       )}
 
-      {tab === "status" && (
-        <div style={{ marginTop: 12, display: "grid", gap: 10 }}>
+      {activeTab === "status" && (
+        <div style={{ display: "grid", gap: 10 }}>
           <div className="pill-row">
             <input
               type="password"
               className="field"
-              style={{ flex: "1 1 200px" }}
-              placeholder="Optional owner CRON_SECRET for pool budgets"
+              style={{ flex: 1 }}
+              placeholder="Optional owner CRON_SECRET"
               aria-label="Owner cron secret"
               value={ownerToken}
               onChange={(e) => setOwnerToken(e.target.value)}
@@ -461,13 +442,14 @@ export function ExpertTools({
                 tabIndex={0}
                 role="region"
                 aria-label="Provider status JSON"
+                className="mono"
                 style={{
                   margin: 0,
                   overflowX: "auto",
                   background: "var(--surface-alt)",
                   padding: 10,
                   borderRadius: 8,
-                  fontSize: "0.82rem"
+                  fontSize: "0.76rem"
                 }}
               >
                 {JSON.stringify(providerStatus, null, 2)}

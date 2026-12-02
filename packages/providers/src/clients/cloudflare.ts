@@ -1,4 +1,5 @@
 import {
+  capEmbeddingText,
   estimateNeurons,
   estimateTokens,
   fnv1a32,
@@ -124,21 +125,7 @@ export class CloudflareEmbeddingClient implements EmbeddingClient {
     this.isLocalFallback = !(accountId && apiToken);
   }
 
-  async embed(texts: string[]): Promise<{
-    vectors: number[][];
-    inputTokens: number;
-    neuronsUsed: number;
-  }> {
-    const inputTokens = texts.reduce((acc, t) => acc + Math.max(1, estimateTokens(t)), 0);
-
-    if (this.isLocalFallback) {
-      return {
-        vectors: texts.map((t) => localDenseEmbed(t)),
-        inputTokens,
-        neuronsUsed: estimateNeurons(this.model, inputTokens, 0)
-      };
-    }
-
+  private async callRemoteBatch(texts: string[]): Promise<number[][]> {
     const res = await fetch(
       `https://api.cloudflare.com/client/v4/accounts/${this.accountId}/ai/run/${this.model}`,
       {
@@ -151,7 +138,10 @@ export class CloudflareEmbeddingClient implements EmbeddingClient {
       }
     );
     if (!res.ok) {
-      throw new Error(`Cloudflare Embed HTTP ${res.status}`);
+      const errBody = await res.text().catch(() => "");
+      const err = new Error(`Cloudflare Embed HTTP ${res.status}: ${errBody.slice(0, 140)}`);
+      (err as Error & { status?: number }).status = res.status;
+      throw err;
     }
     const json = (await res.json()) as {
       success: boolean;
@@ -161,8 +151,78 @@ export class CloudflareEmbeddingClient implements EmbeddingClient {
     if (!json.success || !json.result?.data) {
       throw new Error(json.errors?.[0]?.message ?? "Cloudflare Embed failed");
     }
+    return json.result.data;
+  }
+
+  private async embedWithBisect(
+    items: Array<{ originalIdx: number; text: string }>
+  ): Promise<number[][]> {
+    if (items.length === 0) return [];
+    try {
+      return await this.callRemoteBatch(items.map((it) => it.text));
+    } catch (err) {
+      const status = (err as Error & { status?: number }).status;
+      if (status === 400 && items.length > 1) {
+        const mid = Math.floor(items.length / 2);
+        const left = await this.embedWithBisect(items.slice(0, mid));
+        const right = await this.embedWithBisect(items.slice(mid));
+        return [...left, ...right];
+      }
+      if (status === 400 && items.length === 1) {
+        const failing = items[0]!;
+        console.error(
+          JSON.stringify({
+            event: "cloudflare_embed_chunk_400",
+            chunk_index: failing.originalIdx,
+            char_len: failing.text.length,
+            reason: err instanceof Error ? err.message : "HTTP 400"
+          })
+        );
+      }
+      throw err;
+    }
+  }
+
+  async embed(texts: string[]): Promise<{
+    vectors: number[][];
+    inputTokens: number;
+    neuronsUsed: number;
+  }> {
+    const validItems = texts
+      .map((t, idx) => ({ originalIdx: idx, text: capEmbeddingText(t, 2000, 512) }))
+      .filter((it) => it.text.trim().length > 0);
+
+    const inputTokens = validItems.reduce((acc, it) => acc + Math.max(1, estimateTokens(it.text)), 0);
+
+    if (validItems.length === 0) {
+      return {
+        vectors: texts.map(() => new Array<number>(1024).fill(0)),
+        inputTokens: 0,
+        neuronsUsed: 0
+      };
+    }
+
+    if (this.isLocalFallback) {
+      const out = texts.map(() => new Array<number>(1024).fill(0));
+      for (const it of validItems) {
+        out[it.originalIdx] = localDenseEmbed(it.text);
+      }
+      return {
+        vectors: out,
+        inputTokens,
+        neuronsUsed: estimateNeurons(this.model, inputTokens, 0)
+      };
+    }
+
+    const remoteVecs = await this.embedWithBisect(validItems);
+    const dims = remoteVecs[0]?.length ?? 1024;
+    const aligned = texts.map(() => new Array<number>(dims).fill(0));
+    validItems.forEach((it, i) => {
+      if (remoteVecs[i]) aligned[it.originalIdx] = remoteVecs[i]!;
+    });
+
     return {
-      vectors: json.result.data,
+      vectors: aligned,
       inputTokens,
       neuronsUsed: estimateNeurons(this.model, inputTokens, 0)
     };

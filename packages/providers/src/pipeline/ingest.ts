@@ -124,14 +124,56 @@ export async function* runIngestPipeline(params: {
     return;
   }
 
+  // Filter out empty or whitespace-only chunks before embedding
+  const validChunks = batch.chunks.filter(
+    (c) => c.text.trim().length > 0 && c.contextual_text.trim().length > 0
+  );
+  if (validChunks.length === 0) {
+    yield {
+      type: "done",
+      doc_id: batch.doc_id,
+      batch_index: batch.batch_index,
+      chunks_stored: 0,
+      deduplicated: false,
+      neurons_used: 0
+    };
+    return;
+  }
+
+  // Register document metadata immediately upon batch 0 so Workspace Docs stays synced
+  const estTokens = validChunks.reduce((acc, c) => acc + c.token_count, 0);
+  let docMeta = existingDoc;
+  if (!docMeta && batch.batch_index === 0) {
+    docMeta = {
+      doc_id: batch.doc_id,
+      doc_title: batch.doc_title,
+      doc_hash: batch.doc_hash,
+      template: batch.template,
+      chunk_count: 0,
+      total_tokens: 0,
+      workspace_ids: [workspace.id],
+      status: batch.total_batches > 1 ? "indexing" : "ready",
+      created_at: new Date().toISOString()
+    };
+    session.documents.push(docMeta);
+    if (!workspace.doc_ids.includes(batch.doc_id)) {
+      workspace.doc_ids.push(batch.doc_id);
+    }
+    workspace.updated_at = new Date().toISOString();
+    await router.state.saveSessionMeta(session);
+  }
+
   // Reserve worst-case ingest neurons atomically (per-IP + global 2,000-neuron pool)
-  const estTokens = batch.chunks.reduce((acc, c) => acc + c.token_count, 0);
   const worstCaseNeurons = Math.max(
     1,
     estimateNeurons(router.embedder.model, Math.ceil(estTokens * 1.15), 0)
   );
   const reservation = await router.reserveNeurons("ingest", ip, worstCaseNeurons);
   if (!reservation.ok) {
+    if (docMeta) {
+      docMeta.status = "partial";
+      await router.state.saveSessionMeta(session);
+    }
     yield {
       type: "error",
       doc_id: batch.doc_id,
@@ -152,13 +194,17 @@ export async function* runIngestPipeline(params: {
   let vectors: number[][];
   let actualNeurons = 0;
   try {
-    const embedded = await router.embedder.embed(batch.chunks.map((c) => c.contextual_text));
+    const embedded = await router.embedder.embed(validChunks.map((c) => c.contextual_text));
     vectors = embedded.vectors;
     actualNeurons = embedded.neuronsUsed;
     router.recordSuccess("embed:cloudflare");
   } catch (err) {
     await router.settleNeurons(reservation, 0);
     router.recordFailure("embed:cloudflare");
+    if (docMeta) {
+      docMeta.status = "partial";
+      await router.state.saveSessionMeta(session);
+    }
     yield {
       type: "error",
       doc_id: batch.doc_id,
@@ -171,7 +217,7 @@ export async function* runIngestPipeline(params: {
 
   await router.settleNeurons(reservation, actualNeurons);
 
-  const points: VectorPoint[] = batch.chunks.map((c, idx) => ({
+  const points: VectorPoint[] = validChunks.map((c, idx) => ({
     id: c.chunk_id,
     dense_vector: vectors[idx] ?? [],
     sparse_vector: encodeSparseBm25(c.contextual_text, cfg.chunking.sparse_buckets),
@@ -201,6 +247,10 @@ export async function* runIngestPipeline(params: {
     await router.vector.ensureCollection();
     await router.vector.upsertPoints(points);
   } catch (err) {
+    if (docMeta) {
+      docMeta.status = "partial";
+      await router.state.saveSessionMeta(session);
+    }
     yield {
       type: "error",
       doc_id: batch.doc_id,
@@ -215,14 +265,14 @@ export async function* runIngestPipeline(params: {
   console.info(
     JSON.stringify({
       event: "ingest_batch",
-      batch_chunks: batch.chunks.length,
+      batch_chunks: validChunks.length,
       aggregate_tokens: estTokens,
       neurons_used: actualNeurons
     })
   );
 
   // Update session metadata
-  const docMeta: DocumentMeta = existingDoc ?? {
+  const targetDoc: DocumentMeta = docMeta ?? {
     doc_id: batch.doc_id,
     doc_title: batch.doc_title,
     doc_hash: batch.doc_hash,
@@ -230,14 +280,19 @@ export async function* runIngestPipeline(params: {
     chunk_count: 0,
     total_tokens: 0,
     workspace_ids: [workspace.id],
+    status: "indexing",
     created_at: new Date().toISOString()
   };
-  docMeta.chunk_count += batch.chunks.length;
-  docMeta.total_tokens += estTokens;
-  if (!docMeta.workspace_ids.includes(workspace.id)) {
-    docMeta.workspace_ids.push(workspace.id);
+  targetDoc.chunk_count += validChunks.length;
+  targetDoc.total_tokens += estTokens;
+  targetDoc.status =
+    batch.batch_index + 1 >= batch.total_batches ? "ready" : "indexing";
+  if (!targetDoc.workspace_ids.includes(workspace.id)) {
+    targetDoc.workspace_ids.push(workspace.id);
   }
-  if (!existingDoc) session.documents.push(docMeta);
+  if (!session.documents.some((d) => d.doc_id === targetDoc.doc_id)) {
+    session.documents.push(targetDoc);
+  }
   if (!workspace.doc_ids.includes(batch.doc_id)) {
     workspace.doc_ids.push(batch.doc_id);
   }
@@ -249,7 +304,7 @@ export async function* runIngestPipeline(params: {
     type: "done",
     doc_id: batch.doc_id,
     batch_index: batch.batch_index,
-    chunks_stored: batch.chunks.length,
+    chunks_stored: validChunks.length,
     deduplicated: false,
     neurons_used: actualNeurons
   };
