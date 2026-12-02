@@ -111,14 +111,14 @@ export function isValidCsrfOrigin(
 
   const origin = headers.get("origin");
   const referer = headers.get("referer");
+  const hostHeader = headers.get("x-forwarded-host") ?? headers.get("host");
 
-  // Allow non-browser server-to-server/test clients only if neither Origin nor Referer is spoofed;
-  // if Origin or Referer is present, it MUST match expectedOrigin (or localhost in dev).
   if (origin) {
     if (origin === expectedOrigin) return true;
     try {
       const o = new URL(origin);
       const e = new URL(expectedOrigin);
+      if (hostHeader && o.host === hostHeader) return true;
       if (
         (o.hostname === "localhost" || o.hostname === "127.0.0.1") &&
         (e.hostname === "localhost" || e.hostname === "127.0.0.1")
@@ -134,6 +134,7 @@ export function isValidCsrfOrigin(
   if (referer) {
     try {
       const r = new URL(referer);
+      if (hostHeader && r.host === hostHeader) return true;
       return r.origin === expectedOrigin;
     } catch {
       return false;

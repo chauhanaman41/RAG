@@ -35,6 +35,12 @@ export interface RouterOverrides {
   allowLocalFallback?: boolean;
 }
 
+function cleanEnv(val: string | undefined): string | undefined {
+  if (!val) return undefined;
+  const trimmed = val.trim().replace(/^["']|["']$/g, "");
+  return trimmed || undefined;
+}
+
 export function utcDayKey(date: Date = new Date()): string {
   return date.toISOString().slice(0, 10);
 }
@@ -51,31 +57,37 @@ export class ProviderRouter {
     const env = process.env;
     const cfg = getConfig();
 
+    const upstashUrl = cleanEnv(env.UPSTASH_REDIS_REST_URL);
+    const upstashToken = cleanEnv(env.UPSTASH_REDIS_REST_TOKEN);
+    const qdrantUrl = cleanEnv(env.QDRANT_URL);
+    const qdrantKey = cleanEnv(env.QDRANT_API_KEY) ?? "";
+    const qdrantCol = cleanEnv(env.QDRANT_COLLECTION) || "inkwell_v1";
+
     this.state =
       overrides.state ??
-      (env.UPSTASH_REDIS_REST_URL && env.UPSTASH_REDIS_REST_TOKEN
-        ? new UpstashStateStore(env.UPSTASH_REDIS_REST_URL, env.UPSTASH_REDIS_REST_TOKEN)
+      (upstashUrl && upstashToken
+        ? new UpstashStateStore(upstashUrl, upstashToken)
         : new MemoryStateStore());
 
     this.vector =
       overrides.vector ??
-      (env.QDRANT_URL
-        ? new QdrantVectorStore(
-            env.QDRANT_URL,
-            env.QDRANT_API_KEY ?? "",
-            env.QDRANT_COLLECTION || "inkwell_v1"
-          )
+      (qdrantUrl
+        ? new QdrantVectorStore(qdrantUrl, qdrantKey, qdrantCol)
         : new MemoryVectorStore());
 
-    const cfAccount = env.CF_ACCOUNT_ID;
-    const cfToken = env.CF_AI_TOKEN;
+    const cfAccount = cleanEnv(env.CF_ACCOUNT_ID);
+    const cfToken = cleanEnv(env.CF_AI_TOKEN);
+    const jinaKey = cleanEnv(env.JINA_API_KEY);
+    const cohereKey = cleanEnv(env.COHERE_API_KEY);
+    const geminiKey = cleanEnv(env.GEMINI_API_KEY);
+    const groqKey = cleanEnv(env.GROQ_API_KEY);
 
     this.embedder =
       overrides.embedder ??
       new CloudflareEmbeddingClient(
         cfAccount,
         cfToken,
-        env.EMBED_MODEL || "@cf/baai/bge-m3"
+        cleanEnv(env.EMBED_MODEL) || "@cf/baai/bge-m3"
       );
 
     this.rerankers = {
@@ -85,19 +97,19 @@ export class ProviderRouter {
           : new CloudflareRerankClient(
               cfAccount,
               cfToken,
-              env.CF_RERANK_MODEL || "@cf/baai/bge-reranker-base"
+              cleanEnv(env.CF_RERANK_MODEL) || "@cf/baai/bge-reranker-base"
             ),
       jina:
         overrides.rerankers?.jina !== undefined
           ? overrides.rerankers.jina
-          : env.JINA_API_KEY
-            ? new JinaRerankClient(env.JINA_API_KEY, env.JINA_RERANK_MODEL || "jina-reranker-v3.5")
+          : jinaKey
+            ? new JinaRerankClient(jinaKey, cleanEnv(env.JINA_RERANK_MODEL) || "jina-reranker-v3.5")
             : null,
       cohere:
         overrides.rerankers?.cohere !== undefined
           ? overrides.rerankers.cohere
-          : env.COHERE_API_KEY
-            ? new CohereRerankClient(env.COHERE_API_KEY)
+          : cohereKey
+            ? new CohereRerankClient(cohereKey)
             : null
     };
 
@@ -105,17 +117,17 @@ export class ProviderRouter {
       gemini:
         overrides.llms?.gemini !== undefined
           ? overrides.llms.gemini
-          : env.GEMINI_API_KEY
-            ? new GeminiLLMClient(env.GEMINI_API_KEY, env.GEMINI_MODEL || "gemini-3.5-flash-lite")
+          : geminiKey
+            ? new GeminiLLMClient(geminiKey, cleanEnv(env.GEMINI_MODEL) || "gemini-3.5-flash-lite")
             : null,
       groq:
         overrides.llms?.groq !== undefined
           ? overrides.llms.groq
-          : env.GROQ_API_KEY
+          : groqKey
             ? new GroqLLMClient(
-                env.GROQ_API_KEY,
-                env.GROQ_MODEL || "openai/gpt-oss-120b",
-                (env.GROQ_REASONING_EFFORT as "low" | "medium" | "high") ||
+                groqKey,
+                cleanEnv(env.GROQ_MODEL) || "openai/gpt-oss-120b",
+                (cleanEnv(env.GROQ_REASONING_EFFORT) as "low" | "medium" | "high") ||
                   cfg.limits.groq.reasoning_effort
               )
             : null,
@@ -126,7 +138,7 @@ export class ProviderRouter {
             ? new CloudflareLLMClient(
                 cfAccount,
                 cfToken,
-                env.CF_FALLBACK_LLM || cfg.providers.llms.cloudflare_fallback_order[0]
+                cleanEnv(env.CF_FALLBACK_LLM) || cfg.providers.llms.cloudflare_fallback_order[0]
               )
             : null
     };

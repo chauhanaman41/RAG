@@ -4,25 +4,27 @@ import { NextResponse } from "next/server";
 import {
   clearSessionCookieHeader,
   prepareRequest,
+  sanitizePublicError,
   withSessionCookie
 } from "@/lib/http";
 
 export const runtime = "nodejs";
 
 export async function GET(req: Request) {
-  const prep = await prepareRequest(req);
-  if (!prep.ok) return prep.response;
-  const { ctx } = prep;
-  const cfg = getConfig().limits;
+  try {
+    const prep = await prepareRequest(req);
+    if (!prep.ok) return prep.response;
+    const { ctx } = prep;
+    const cfg = getConfig().limits;
 
-  const existingBeforeTouch = await ctx.router.state.getSessionMeta(ctx.sessionId);
-  const evicted = !ctx.isNewSession && existingBeforeTouch === null;
+    const existingBeforeTouch = await ctx.router.state.getSessionMeta(ctx.sessionId);
+    const evicted = !ctx.isNewSession && existingBeforeTouch === null;
 
-  await ctx.router.state.touchSession(
-    ctx.sessionId,
-    cfg.session_advisory.ttl_days,
-    cfg.session_advisory.touch_debounce_seconds
-  );
+    await ctx.router.state.touchSession(
+      ctx.sessionId,
+      cfg.session_advisory.ttl_days,
+      cfg.session_advisory.touch_debounce_seconds
+    );
 
   const session = await ctx.router.state.getSessionMeta(ctx.sessionId);
   if (session && session.documents.length === 0) {
@@ -87,6 +89,12 @@ export async function GET(req: Request) {
     }),
     ctx
   );
+  } catch (err) {
+    return NextResponse.json(
+      { error: sanitizePublicError(err, "Failed to load notebook") },
+      { status: 500 }
+    );
+  }
 }
 
 export async function DELETE(req: Request) {
