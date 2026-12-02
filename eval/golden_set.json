@@ -1,0 +1,98 @@
+{
+  "version": "1.0.0",
+  "documents": [
+    {
+      "doc_id": "eval_paper_1",
+      "doc_title": "Solar Microgrid Efficiency Study 2025",
+      "template": "paper",
+      "text": "# Abstract\nDistributed solar microgrids deployed across 14 rural clinics achieved 99.4% uptime and reduced diesel generator fuel consumption by 68% over a 12-month field trial.\n\n# 2. Methodology\nEach site installed a 24 kW photovoltaic array paired with a 96 kWh lithium iron phosphate (LFP) battery bank and an automated load-shedding controller operating on a 500 ms telemetry loop.\n\n# 3. Results\nPeak inverter efficiency measured 97.2% at 60% rated load. Battery round-trip efficiency averaged 91.5% across ambient temperatures between 12 C and 41 C. Maintenance visits dropped from 18 per year to 3 scheduled inspections per year.\n\n# 4. Limitations\nMonsoon cloud cover exceeding 5 consecutive days required manual diesel backup activation at 2 coastal sites."
+    },
+    {
+      "doc_id": "eval_contract_1",
+      "doc_title": "Meridian Cloud Services Terms",
+      "template": "contract",
+      "text": "1.1 Scope of Service\nMeridian provides managed data storage in US-East-1 with daily encrypted snapshots retained for 30 days.\n\n1.2 Termination and Notice\nEither party may terminate this agreement upon 45 days written notice prior to the renewal date. Upon termination, customer exports remain available for 14 calendar days before permanent deletion.\n\n2.1 Liability Cap\nTotal aggregate liability under this agreement shall not exceed the fees paid by Customer during the preceding 6 months, or $5,000 USD, whichever is greater.\n\n2.2 Incident Notification\nMeridian shall notify Customer of any confirmed security breach affecting Customer data within 24 hours of confirmation."
+    },
+    {
+      "doc_id": "eval_table_1",
+      "doc_title": "Regional Transit Ridership 2025",
+      "template": "table",
+      "text": "| Line | Q1 Riders (k) | Q2 Riders (k) | On-Time % | Operating Cost ($M) |\n| --- | --- | --- | --- | --- |\n| North Express | 420 | 465 | 94.2 | 12.4 |\n| Harbor Rail | 310 | 335 | 91.8 | 9.8 |\n| Valley Shuttle | 185 | 210 | 96.5 | 4.6 |\n| Metro Loop | 590 | 615 | 89.4 | 15.1 |"
+    },
+    {
+      "doc_id": "eval_thread_1",
+      "doc_title": "Release 4.2 Incident Postmortem Thread",
+      "template": "thread",
+      "text": "From: Priya Nair <priya@example.org>\nSubject: Checkout latency spike in v4.2\nDate: 2025-10-12\n\nAt 14:10 UTC, p95 checkout latency jumped from 180 ms to 2,400 ms after enabling connection pooler v4.2.\n\nFrom: Leo Vance <leo@example.org>\nOn 2025-10-12, Priya Nair wrote:\n> At 14:10 UTC, p95 checkout latency jumped from 180 ms to 2,400 ms\n\nConfirmed the root cause: idle_timeout was misconfigured to 50 ms instead of 5,000 ms, causing constant TLS handshakes. Rolling back to v4.1 restored p95 latency to 175 ms by 14:38 UTC."
+    },
+    {
+      "doc_id": "eval_qa_1",
+      "doc_title": "Campus Library Operations FAQ",
+      "template": "qa",
+      "text": "Q1: What are the standard borrowing limits for graduate students?\nA1: Graduate students may borrow up to 35 physical books for a loan period of 60 days, with up to 2 online renewals.\n\nQ2: How much is the overdue fee for reserved textbooks?\nA2: Reserved course textbooks incur a late fee of $2.50 per hour after the 3-hour loan window expires, capped at $25 per day.\n\nQ3: Does the library provide 24-hour study rooms?\nA3: Quiet study rooms on Floor 3 remain open 24 hours a day from Sunday at 08:00 until Friday at 22:00 during fall and spring semesters."
+    }
+  ],
+  "questions": [
+    { "id": "q01", "kind": "factual", "q": "What uptime did the rural clinic solar microgrids achieve?", "expected_doc": "eval_paper_1", "expected_terms": ["99.4%"], "answerable": true },
+    { "id": "q02", "kind": "factual", "q": "By what percentage did the solar microgrids cut diesel fuel use?", "expected_doc": "eval_paper_1", "expected_terms": ["68%"], "answerable": true },
+    { "id": "q03", "kind": "factual", "q": "How many rural clinics participated in the microgrid trial?", "expected_doc": "eval_paper_1", "expected_terms": ["14"], "answerable": true },
+    { "id": "q04", "kind": "factual", "q": "What is the capacity of each clinic photovoltaic array?", "expected_doc": "eval_paper_1", "expected_terms": ["24 kW"], "answerable": true },
+    { "id": "q05", "kind": "factual", "q": "What battery chemistry and kWh capacity were installed per site?", "expected_doc": "eval_paper_1", "expected_terms": ["96 kWh", "LFP"], "answerable": true },
+    { "id": "q06", "kind": "factual", "q": "What telemetry loop interval does the load-shedding controller use?", "expected_doc": "eval_paper_1", "expected_terms": ["500 ms"], "answerable": true },
+    { "id": "q07", "kind": "factual", "q": "What was the peak inverter efficiency measured during the study?", "expected_doc": "eval_paper_1", "expected_terms": ["97.2%"], "answerable": true },
+    { "id": "q08", "kind": "factual", "q": "What average round-trip efficiency did the batteries achieve?", "expected_doc": "eval_paper_1", "expected_terms": ["91.5%"], "answerable": true },
+    { "id": "q09", "kind": "factual", "q": "How many annual maintenance visits were needed after microgrid deployment?", "expected_doc": "eval_paper_1", "expected_terms": ["3"], "answerable": true },
+    { "id": "q10", "kind": "factual", "q": "Which weather limitation triggered diesel backup at coastal sites?", "expected_doc": "eval_paper_1", "expected_terms": ["Monsoon", "5"], "answerable": true },
+
+    { "id": "q11", "kind": "factual", "q": "In what region does Meridian store managed customer data?", "expected_doc": "eval_contract_1", "expected_terms": ["US-East-1"], "answerable": true },
+    { "id": "q12", "kind": "factual", "q": "How many days are Meridian encrypted snapshots retained?", "expected_doc": "eval_contract_1", "expected_terms": ["30 days"], "answerable": true },
+    { "id": "q13", "kind": "factual", "q": "How much advance written notice is required to terminate the Meridian contract?", "expected_doc": "eval_contract_1", "expected_terms": ["45 days"], "answerable": true },
+    { "id": "q14", "kind": "factual", "q": "How long do customer exports remain downloadable after termination?", "expected_doc": "eval_contract_1", "expected_terms": ["14"], "answerable": true },
+    { "id": "q15", "kind": "factual", "q": "What is the minimum dollar liability cap under Meridian terms?", "expected_doc": "eval_contract_1", "expected_terms": ["$5,000"], "answerable": true },
+    { "id": "q16", "kind": "factual", "q": "How many months of fees bound the Meridian liability cap?", "expected_doc": "eval_contract_1", "expected_terms": ["6 months"], "answerable": true },
+    { "id": "q17", "kind": "factual", "q": "Within how many hours must Meridian report a confirmed security breach?", "expected_doc": "eval_contract_1", "expected_terms": ["24 hours"], "answerable": true },
+
+    { "id": "q18", "kind": "factual", "q": "What was North Express Q2 ridership?", "expected_doc": "eval_table_1", "expected_terms": ["465"], "answerable": true },
+    { "id": "q19", "kind": "factual", "q": "Which transit line had the highest on-time percentage?", "expected_doc": "eval_table_1", "expected_terms": ["Valley Shuttle", "96.5"], "answerable": true },
+    { "id": "q20", "kind": "factual", "q": "What is Harbor Rail operating cost in millions?", "expected_doc": "eval_table_1", "expected_terms": ["9.8"], "answerable": true },
+    { "id": "q21", "kind": "factual", "q": "What was Metro Loop Q1 ridership?", "expected_doc": "eval_table_1", "expected_terms": ["590"], "answerable": true },
+    { "id": "q22", "kind": "factual", "q": "Which transit line had the lowest on-time percentage?", "expected_doc": "eval_table_1", "expected_terms": ["Metro Loop", "89.4"], "answerable": true },
+    { "id": "q23", "kind": "factual", "q": "What was Valley Shuttle Q2 ridership?", "expected_doc": "eval_table_1", "expected_terms": ["210"], "answerable": true },
+    { "id": "q24", "kind": "factual", "q": "What is North Express operating cost?", "expected_doc": "eval_table_1", "expected_terms": ["12.4"], "answerable": true },
+    { "id": "q25", "kind": "factual", "q": "What was Harbor Rail on-time percentage?", "expected_doc": "eval_table_1", "expected_terms": ["91.8"], "answerable": true },
+
+    { "id": "q26", "kind": "factual", "q": "When did the v4.2 checkout latency spike begin in UTC?", "expected_doc": "eval_thread_1", "expected_terms": ["14:10 UTC"], "answerable": true },
+    { "id": "q27", "kind": "factual", "q": "How high did p95 checkout latency climb during the v4.2 incident?", "expected_doc": "eval_thread_1", "expected_terms": ["2,400 ms"], "answerable": true },
+    { "id": "q28", "kind": "factual", "q": "Who diagnosed the idle_timeout misconfiguration in the release thread?", "expected_doc": "eval_thread_1", "expected_terms": ["Leo Vance"], "answerable": true },
+    { "id": "q29", "kind": "factual", "q": "What was idle_timeout misconfigured to in connection pooler v4.2?", "expected_doc": "eval_thread_1", "expected_terms": ["50 ms"], "answerable": true },
+    { "id": "q30", "kind": "factual", "q": "What should idle_timeout have been set to?", "expected_doc": "eval_thread_1", "expected_terms": ["5,000 ms"], "answerable": true },
+    { "id": "q31", "kind": "factual", "q": "At what UTC time did rolling back to v4.1 restore p95 latency?", "expected_doc": "eval_thread_1", "expected_terms": ["14:38 UTC"], "answerable": true },
+    { "id": "q32", "kind": "factual", "q": "What was p95 latency after rolling back to v4.1?", "expected_doc": "eval_thread_1", "expected_terms": ["175 ms"], "answerable": true },
+
+    { "id": "q33", "kind": "factual", "q": "How many physical books can graduate students borrow at once?", "expected_doc": "eval_qa_1", "expected_terms": ["35"], "answerable": true },
+    { "id": "q34", "kind": "factual", "q": "What is the graduate student book loan duration in days?", "expected_doc": "eval_qa_1", "expected_terms": ["60 days"], "answerable": true },
+    { "id": "q35", "kind": "factual", "q": "How many online renewals are allowed for graduate student loans?", "expected_doc": "eval_qa_1", "expected_terms": ["2"], "answerable": true },
+    { "id": "q36", "kind": "factual", "q": "What is the hourly late fee for reserved course textbooks?", "expected_doc": "eval_qa_1", "expected_terms": ["$2.50"], "answerable": true },
+    { "id": "q37", "kind": "factual", "q": "What is the daily cap on reserved textbook late fees?", "expected_doc": "eval_qa_1", "expected_terms": ["$25"], "answerable": true },
+    { "id": "q38", "kind": "factual", "q": "Which floor hosts the 24-hour quiet study rooms?", "expected_doc": "eval_qa_1", "expected_terms": ["Floor 3"], "answerable": true },
+    { "id": "q39", "kind": "factual", "q": "When do 24-hour quiet study rooms close on Friday?", "expected_doc": "eval_qa_1", "expected_terms": ["22:00"], "answerable": true },
+    { "id": "q40", "kind": "factual", "q": "Who reported the checkout latency jump in the release thread?", "expected_doc": "eval_thread_1", "expected_terms": ["Priya Nair"], "answerable": true },
+
+    { "id": "q41", "kind": "overview", "q": "Summarize the key methodology, performance results, and coastal limitations of the solar microgrid study.", "expected_doc": "eval_paper_1", "expected_terms": ["99.4%", "96 kWh", "Monsoon"], "answerable": true },
+    { "id": "q42", "kind": "overview", "q": "Provide an overview of Meridian Cloud Services retention, termination notice, liability cap, and breach SLA.", "expected_doc": "eval_contract_1", "expected_terms": ["30 days", "45 days", "$5,000", "24 hours"], "answerable": true },
+    { "id": "q43", "kind": "overview", "q": "Summarize the 2025 regional transit ridership trends and operating costs across all four lines.", "expected_doc": "eval_table_1", "expected_terms": ["North Express", "Metro Loop", "Valley Shuttle"], "answerable": true },
+    { "id": "q44", "kind": "overview", "q": "Give a complete timeline and root cause summary of the v4.2 checkout latency incident.", "expected_doc": "eval_thread_1", "expected_terms": ["14:10 UTC", "50 ms", "14:38 UTC"], "answerable": true },
+    { "id": "q45", "kind": "overview", "q": "Summarize all graduate borrowing limits, reserved textbook fines, and Floor 3 study room hours.", "expected_doc": "eval_qa_1", "expected_terms": ["35", "$2.50", "Floor 3"], "answerable": true },
+
+    { "id": "q46", "kind": "unanswerable", "q": "What brand of coffee machine is installed in the Floor 3 campus library lounge?", "expected_doc": null, "expected_terms": [], "answerable": false },
+    { "id": "q47", "kind": "unanswerable", "q": "What was the exact stock price of Meridian Cloud on October 12?", "expected_doc": null, "expected_terms": [], "answerable": false },
+    { "id": "q48", "kind": "unanswerable", "q": "Which surgical procedures were performed inside the 14 rural clinics?", "expected_doc": null, "expected_terms": [], "answerable": false },
+    { "id": "q49", "kind": "unanswerable", "q": "How many bicycle racks are built at Harbor Rail stations?", "expected_doc": null, "expected_terms": [], "answerable": false },
+    { "id": "q50", "kind": "unanswerable", "q": "What programming language was connection pooler v4.2 written in?", "expected_doc": null, "expected_terms": [], "answerable": false },
+    { "id": "q51", "kind": "unanswerable", "q": "What is the CEO salary at Meridian Cloud Services?", "expected_doc": null, "expected_terms": [], "answerable": false },
+    { "id": "q52", "kind": "unanswerable", "q": "How much snowfall occurred at the coastal microgrid sites in December?", "expected_doc": null, "expected_terms": [], "answerable": false },
+    { "id": "q53", "kind": "unanswerable", "q": "What undergraduate fine applies to lost library keys?", "expected_doc": null, "expected_terms": [], "answerable": false },
+    { "id": "q54", "kind": "unanswerable", "q": "Which ticket fare discount applies to Metro Loop weekend passes?", "expected_doc": null, "expected_terms": [], "answerable": false },
+    { "id": "q55", "kind": "unanswerable", "q": "Who approved the firewall hardware vendor contract for US-West-2?", "expected_doc": null, "expected_terms": [], "answerable": false }
+  ]
+}

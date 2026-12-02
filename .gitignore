@@ -1,0 +1,38 @@
+# Dependencies
+node_modules/
+
+# Build & Framework Artifacts
+.next/
+out/
+dist/
+build/
+*.tsbuildinfo
+next-env.d.ts
+apps/web/public/pdf.worker.min.mjs
+
+# Environment & Secrets
+.env
+.env.*
+!.env.example
+
+# Deployment
+.vercel/
+
+# Test & Coverage Artifacts
+coverage/
+playwright-report/
+test-results/
+blob-report/
+playwright/.cache/
+
+# Local Working Docs & Temp Files
+prd_zero_cost_*.md
+.inkwell-tmp/
+*.tmp
+*.log
+npm-debug.log*
+
+# OS Files
+.DS_Store
+Thumbs.db
+desktop.ini

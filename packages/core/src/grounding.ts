@@ -1,0 +1,205 @@
+import {
+  AnswerMetaSchema,
+  VizSpecSchema,
+  type AnswerMeta,
+  type RetrievedSource,
+  type VizSpec
+} from "./schemas";
+import { extractNumbers } from "./text";
+
+export interface ParsedAnswer {
+  markdown: string;
+  viz: VizSpec | null;
+  meta: AnswerMeta;
+  citedIndices: number[];
+}
+
+function tryParseJson(raw: string): unknown | null {
+  try {
+    return JSON.parse(raw);
+  } catch {
+    return null;
+  }
+}
+
+export function extractCitedIndices(markdown: string): number[] {
+  const nums = new Set<number>();
+  for (const m of markdown.matchAll(/\[(\d+)\]/g)) {
+    const n = Number(m[1]);
+    if (Number.isInteger(n) && n > 0) nums.add(n);
+  }
+  return [...nums].sort((a, b) => a - b);
+}
+
+/**
+ * Resilient parser for LLM outputs containing Markdown + optional ```viz JSON + trailing ```json meta.
+ */
+export function parseAnswerOutput(rawText: string): ParsedAnswer {
+  let working = rawText.trim();
+  let viz: VizSpec | null = null;
+  let meta: AnswerMeta = { answerable: "yes", confidence: 0.7, follow_ups: [] };
+
+  // Extract fenced blocks (viz and json/meta)
+  const fenceRegex = /```(viz|json)?\s*([\s\S]*?)```/gi;
+  const removals: Array<{ start: number; end: number }> = [];
+
+  for (const match of working.matchAll(fenceRegex)) {
+    const lang = (match[1] ?? "").toLowerCase();
+    const body = (match[2] ?? "").trim();
+    const parsed = tryParseJson(body);
+    if (!parsed || typeof parsed !== "object") continue;
+
+    if (lang === "viz" || "type" in (parsed as Record<string, unknown>)) {
+      const vRes = VizSpecSchema.safeParse(parsed);
+      if (vRes.success && !viz) {
+        viz = vRes.data;
+        removals.push({ start: match.index ?? 0, end: (match.index ?? 0) + match[0].length });
+        continue;
+      }
+    }
+
+    if ("answerable" in (parsed as Record<string, unknown>)) {
+      const mRes = AnswerMetaSchema.safeParse(parsed);
+      if (mRes.success) {
+        meta = mRes.data;
+        removals.push({ start: match.index ?? 0, end: (match.index ?? 0) + match[0].length });
+      }
+    }
+  }
+
+  if (removals.length > 0) {
+    let stripped = "";
+    let cursor = 0;
+    for (const r of removals.sort((a, b) => a.start - b.start)) {
+      stripped += working.slice(cursor, r.start);
+      cursor = r.end;
+    }
+    stripped += working.slice(cursor);
+    working = stripped.trim();
+  } else {
+    // Also handle unfenced trailing JSON line if present
+    const trailingMatch = working.match(/(\{\s*"answerable"\s*:[\s\S]*\})\s*$/);
+    if (trailingMatch && trailingMatch[1]) {
+      const parsed = tryParseJson(trailingMatch[1]);
+      const mRes = AnswerMetaSchema.safeParse(parsed);
+      if (mRes.success) {
+        meta = mRes.data;
+        working = working.slice(0, trailingMatch.index).trim();
+      }
+    }
+  }
+
+  // Detect refusal language if meta didn't explicitly flag no-answer
+  if (
+    meta.answerable === "yes" &&
+    /\b(?:not\s+found\s+in\s+the\s+provided\s+sources|cannot\s+answer\s+from\s+the\s+sources|no\s+information\s+in\s+the\s+sources)\b/i.test(
+      working
+    )
+  ) {
+    meta = { ...meta, answerable: "no", confidence: Math.min(meta.confidence, 0.25) };
+  }
+
+  return {
+    markdown: working,
+    viz,
+    meta,
+    citedIndices: extractCitedIndices(working)
+  };
+}
+
+function isNumberGrounded(val: number, sourceNums: number[]): boolean {
+  if (!Number.isFinite(val)) return false;
+  return sourceNums.some((sn) => {
+    if (sn === val) return true;
+    const tol = Math.max(1e-6, Math.abs(sn) * 0.005);
+    return Math.abs(sn - val) <= tol;
+  });
+}
+
+function collectVizNumbers(viz: VizSpec): number[] {
+  const nums: number[] = [];
+  switch (viz.type) {
+    case "bar":
+      for (const item of viz.items) nums.push(item.value);
+      break;
+    case "timeline":
+      for (const ev of viz.events) {
+        if (typeof ev.value === "number") nums.push(ev.value);
+      }
+      break;
+    case "metric_cards":
+      for (const c of viz.cards) {
+        if (typeof c.value === "number") nums.push(c.value);
+        else nums.push(...extractNumbers(c.value));
+      }
+      break;
+    case "comparison":
+      for (const r of viz.rows) {
+        for (const v of r.values) {
+          if (typeof v === "number") nums.push(v);
+          else nums.push(...extractNumbers(v));
+        }
+      }
+      break;
+    case "table":
+      for (const r of viz.rows) {
+        for (const cell of r) {
+          if (typeof cell === "number") nums.push(cell);
+          else nums.push(...extractNumbers(cell));
+        }
+      }
+      break;
+    case "flow":
+      for (const n of viz.nodes) nums.push(...extractNumbers(n.label));
+      for (const e of viz.edges) if (e.label) nums.push(...extractNumbers(e.label));
+      break;
+  }
+  return nums;
+}
+
+/**
+ * Validates that every numeric figure inside a generated viz spec appears in retrieved sources.
+ */
+export function validateVizGrounding(
+  viz: VizSpec,
+  sources: RetrievedSource[]
+): { grounded: boolean; totalNumbers: number; ungroundedNumbers: number[] } {
+  const parsed = VizSpecSchema.safeParse(viz);
+  if (!parsed.success) {
+    return { grounded: false, totalNumbers: 0, ungroundedNumbers: [] };
+  }
+
+  const sourceNumbers = sources.flatMap((s) => extractNumbers(`${s.doc_title} ${s.text}`));
+  const vizNums = collectVizNumbers(parsed.data);
+  if (vizNums.length === 0) {
+    return { grounded: true, totalNumbers: 0, ungroundedNumbers: [] };
+  }
+
+  const ungrounded = vizNums.filter((n) => !isNumberGrounded(n, sourceNumbers));
+  return {
+    grounded: ungrounded.length === 0,
+    totalNumbers: vizNums.length,
+    ungroundedNumbers: ungrounded
+  };
+}
+
+export interface CitedSentence {
+  sentence_index: number;
+  sentence: string;
+  citations: number[];
+}
+
+export function extractCitedSentences(markdown: string): CitedSentence[] {
+  const sentences = markdown
+    .split(/(?<=[.!?])\s+/)
+    .map((s) => s.trim())
+    .filter(Boolean);
+
+  return sentences
+    .map((sentence, idx) => ({
+      sentence_index: idx,
+      sentence,
+      citations: extractCitedIndices(sentence)
+    }))
+    .filter((s) => s.citations.length > 0);
+}

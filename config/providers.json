@@ -1,0 +1,136 @@
+{
+  "version": "1.0.0",
+  "providers": [
+    {
+      "id": "qdrant",
+      "name": "Qdrant Cloud Free",
+      "role": "Vector DB",
+      "data_location": "AWS eu-west-1; telemetry/config metadata with Qdrant (Berlin processor)",
+      "training_policy": "unverified",
+      "opt_out_recorded_on": null,
+      "source_url": "https://cloud.qdrant.io/dpa",
+      "checked_on": "2026-12-02",
+      "reset_utc": null,
+      "notes": "Cluster configuration & telemetry metadata shared with Qdrant; read operative DPA clause before changing policy."
+    },
+    {
+      "id": "cloudflare",
+      "name": "Cloudflare Workers AI",
+      "role": "Embeddings, Primary Reranker & Fallback LLM",
+      "data_location": "Global edge / US",
+      "training_policy": "unverified",
+      "opt_out_recorded_on": null,
+      "source_url": "https://developers.cloudflare.com/workers-ai/platform/pricing/",
+      "checked_on": "2026-12-02",
+      "reset_utc": "00:00",
+      "notes": "10,000 neurons/day shared pool resetting 00:00 UTC; read Customer DPA v6.3 training clause before marking no-training."
+    },
+    {
+      "id": "jina",
+      "name": "Jina Reranker",
+      "role": "Optional Standard Reranker",
+      "data_location": "Cloud API",
+      "training_policy": "unverified",
+      "opt_out_recorded_on": null,
+      "source_url": "https://jina.ai/reranker/",
+      "checked_on": "2026-12-02",
+      "reset_utc": null,
+      "notes": "Optional 10M one-time token grant tracked in Redis; Standard mode only."
+    },
+    {
+      "id": "cohere",
+      "name": "Cohere Rerank",
+      "role": "Last-Resort Standard Reranker",
+      "data_location": "Cloud API",
+      "training_policy": "unverified",
+      "opt_out_recorded_on": null,
+      "source_url": "https://docs.cohere.com/docs/rate-limits",
+      "checked_on": "2026-12-02",
+      "reset_utc": null,
+      "notes": "Trial 10 RPM / 1,000 calls per month; Standard mode only."
+    },
+    {
+      "id": "gemini",
+      "name": "Google Gemini",
+      "role": "Standard LLM",
+      "data_location": "US / Google Cloud",
+      "training_policy": "trains",
+      "opt_out_recorded_on": null,
+      "source_url": "https://ai.google.dev/gemini-api/terms",
+      "checked_on": "2026-12-02",
+      "reset_utc": "08:00",
+      "notes": "Free tier allows product improvement/training and restricts EEA/UK/CH; resets midnight Pacific."
+    },
+    {
+      "id": "groq",
+      "name": "Groq",
+      "role": "Private LLM & Standard Fallback",
+      "data_location": "US",
+      "training_policy": "unverified",
+      "opt_out_recorded_on": null,
+      "source_url": "https://console.groq.com/docs/legal/customer-data-processing-addendum",
+      "checked_on": "2026-12-02",
+      "reset_utc": "00:00",
+      "notes": "Enable Zero Data Retention (ZDR) in Data Controls; read DPA training clause before marking no-training."
+    },
+    {
+      "id": "upstash",
+      "name": "Upstash Redis Free",
+      "role": "Cache, Rate Limits & Session Metadata",
+      "data_location": "US",
+      "training_policy": "unverified",
+      "opt_out_recorded_on": null,
+      "source_url": "https://upstash.com/static/trust/dpa.pdf",
+      "checked_on": "2026-12-02",
+      "reset_utc": null,
+      "notes": "Audit logs may include IP addresses; read DPA training clause before changing policy."
+    },
+    {
+      "id": "vercel",
+      "name": "Vercel Hobby",
+      "role": "App Hosting (iad1)",
+      "data_location": "US East (iad1)",
+      "training_policy": "trains",
+      "opt_out_recorded_on": null,
+      "source_url": "https://vercel.com/legal/privacy-notice",
+      "checked_on": "2026-12-02",
+      "reset_utc": null,
+      "notes": "Hobby allows AI training by default with self-serve opt-out in Team -> Data Preferences; cannot opt out of non-training product improvement."
+    }
+  ],
+  "rerankers": {
+    "cloudflare": {
+      "model": "@cf/baai/bge-reranker-base",
+      "refuse_below": 0.25,
+      "confident_above": 0.55,
+      "verify_weak_below": 0.22
+    },
+    "jina": {
+      "model": "jina-reranker-v3.5",
+      "refuse_below": 0.28,
+      "confident_above": 0.58,
+      "verify_weak_below": 0.24
+    },
+    "cohere": {
+      "model": "rerank-v3.5",
+      "refuse_below": 0.25,
+      "confident_above": 0.55,
+      "verify_weak_below": 0.22
+    },
+    "local": {
+      "model": "local-lexical-rerank",
+      "refuse_below": 0.34,
+      "confident_above": 0.48,
+      "verify_weak_below": 0.2
+    }
+  },
+  "dense_refuse_below": 0.42,
+  "llms": {
+    "standard": ["gemini", "groq", "cloudflare"],
+    "private": ["groq", "cloudflare"],
+    "cloudflare_fallback_order": [
+      "@cf/meta/llama-3.1-8b-instruct-fast",
+      "@cf/openai/gpt-oss-120b"
+    ]
+  }
+}

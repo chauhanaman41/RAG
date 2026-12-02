@@ -1,0 +1,20 @@
+{
+  "extends": "./tsconfig.base.json",
+  "compilerOptions": {
+    "noEmit": true,
+    "paths": {
+      "@/*": ["apps/web/src/*"],
+      "@inkwell/core": ["packages/core/src/index.ts"],
+      "@inkwell/core/*": ["packages/core/src/*"],
+      "@inkwell/providers": ["packages/providers/src/index.ts"],
+      "@inkwell/providers/*": ["packages/providers/src/*"]
+    }
+  },
+  "include": [
+    "packages/*/src/**/*.ts",
+    "scripts/**/*.ts",
+    "eval/**/*.ts",
+    "tests/**/*.ts"
+  ],
+  "exclude": ["node_modules", "**/dist/**", "**/.next/**"]
+}

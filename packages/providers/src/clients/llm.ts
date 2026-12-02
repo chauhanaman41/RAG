@@ -1,0 +1,201 @@
+import { estimateTokens, getModelMaxTokens, type ModeId } from "@inkwell/core";
+import type { LLMChatRequest, LLMClient, LLMStreamChunk } from "../types";
+
+async function* parseSseStream(
+  body: ReadableStream<Uint8Array>
+): AsyncIterable<string> {
+  const reader = body.getReader();
+  const decoder = new TextDecoder();
+  let buffer = "";
+  try {
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      buffer += decoder.decode(value, { stream: true });
+      const lines = buffer.split(/\r?\n/);
+      buffer = lines.pop() ?? "";
+      for (const line of lines) {
+        const trimmed = line.trim();
+        if (!trimmed.startsWith("data:")) continue;
+        const payload = trimmed.slice(5).trim();
+        if (!payload || payload === "[DONE]") continue;
+        yield payload;
+      }
+    }
+  } finally {
+    reader.releaseLock();
+  }
+}
+
+export class GeminiLLMClient implements LLMClient {
+  readonly id = "gemini" as const;
+  readonly model: string;
+
+  constructor(
+    private apiKey: string,
+    model = "gemini-2.5-flash"
+  ) {
+    this.model = model.replace(/^models\//, "");
+  }
+
+  supportsMode(mode: ModeId): boolean {
+    return mode === "standard";
+  }
+
+  async *streamChat(req: LLMChatRequest): AsyncIterable<LLMStreamChunk> {
+    const maxOutputTokens = Math.min(req.maxTokens, getModelMaxTokens(this.model, 1024));
+    const url = `https://generativelanguage.googleapis.com/v1beta/models/${this.model}:streamGenerateContent?alt=sse`;
+
+    const res = await fetch(url, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "x-goog-api-key": this.apiKey
+      },
+      body: JSON.stringify({
+        systemInstruction: { parts: [{ text: req.system }] },
+        contents: req.messages.map((m) => ({
+          role: m.role === "assistant" ? "model" : "user",
+          parts: [{ text: m.content }]
+        })),
+        generationConfig: {
+          maxOutputTokens,
+          temperature: req.temperature ?? 0.2,
+          ...(req.jsonMode ? { responseMimeType: "application/json" } : {})
+        }
+      })
+    });
+
+    if (!res.ok || !res.body) {
+      const errText = await res.text().catch(() => "");
+      throw new Error(`Gemini HTTP ${res.status}: ${errText.slice(0, 200)}`);
+    }
+
+    let inputTokens = estimateTokens(req.system + req.messages.map((m) => m.content).join("\n"));
+    let outputTokens = 0;
+    let reasoningTokens = 0;
+    let accumulated = "";
+
+    for await (const raw of parseSseStream(res.body)) {
+      let chunk: {
+        candidates?: Array<{ content?: { parts?: Array<{ text?: string; thought?: boolean }> } }>;
+        usageMetadata?: {
+          promptTokenCount?: number;
+          candidatesTokenCount?: number;
+          thoughtsTokenCount?: number;
+        };
+      };
+      try {
+        chunk = JSON.parse(raw);
+      } catch {
+        continue;
+      }
+
+      const parts = chunk.candidates?.[0]?.content?.parts ?? [];
+      for (const p of parts) {
+        if (p.text && !p.thought) {
+          accumulated += p.text;
+          yield { delta: p.text };
+        }
+      }
+      if (chunk.usageMetadata) {
+        inputTokens = chunk.usageMetadata.promptTokenCount ?? inputTokens;
+        outputTokens = chunk.usageMetadata.candidatesTokenCount ?? outputTokens;
+        reasoningTokens = chunk.usageMetadata.thoughtsTokenCount ?? reasoningTokens;
+      }
+    }
+
+    yield {
+      done: true,
+      usage: {
+        input_tokens: inputTokens,
+        output_tokens: outputTokens || estimateTokens(accumulated),
+        reasoning_tokens: reasoningTokens
+      }
+    };
+  }
+}
+
+export class GroqLLMClient implements LLMClient {
+  readonly id = "groq" as const;
+  readonly model: string;
+  private reasoningEffort: "low" | "medium" | "high";
+
+  constructor(
+    private apiKey: string,
+    model = "openai/gpt-oss-120b",
+    reasoningEffort: "low" | "medium" | "high" = "low"
+  ) {
+    this.model = model;
+    this.reasoningEffort = reasoningEffort;
+  }
+
+  supportsMode(_mode: ModeId): boolean {
+    return true;
+  }
+
+  async *streamChat(req: LLMChatRequest): AsyncIterable<LLMStreamChunk> {
+    const maxTokens = Math.min(req.maxTokens, getModelMaxTokens(this.model, 1500));
+    const res = await fetch("https://api.groq.com/openai/v1/chat/completions", {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${this.apiKey}`,
+        "Content-Type": "application/json"
+      },
+      body: JSON.stringify({
+        model: this.model,
+        messages: [{ role: "system", content: req.system }, ...req.messages],
+        max_tokens: maxTokens,
+        temperature: req.temperature ?? 0.2,
+        reasoning_effort: this.reasoningEffort,
+        stream: true,
+        stream_options: { include_usage: true }
+      })
+    });
+
+    if (!res.ok || !res.body) {
+      const errText = await res.text().catch(() => "");
+      throw new Error(`Groq HTTP ${res.status}: ${errText.slice(0, 200)}`);
+    }
+
+    let inputTokens = estimateTokens(req.system + req.messages.map((m) => m.content).join("\n"));
+    let outputTokens = 0;
+    let reasoningTokens = 0;
+    let accumulated = "";
+
+    for await (const raw of parseSseStream(res.body)) {
+      let chunk: {
+        choices?: Array<{ delta?: { content?: string | null } }>;
+        usage?: {
+          prompt_tokens?: number;
+          completion_tokens?: number;
+          completion_tokens_details?: { reasoning_tokens?: number };
+        };
+      };
+      try {
+        chunk = JSON.parse(raw);
+      } catch {
+        continue;
+      }
+      const delta = chunk.choices?.[0]?.delta?.content;
+      if (delta) {
+        accumulated += delta;
+        yield { delta };
+      }
+      if (chunk.usage) {
+        inputTokens = chunk.usage.prompt_tokens ?? inputTokens;
+        outputTokens = chunk.usage.completion_tokens ?? outputTokens;
+        reasoningTokens = chunk.usage.completion_tokens_details?.reasoning_tokens ?? reasoningTokens;
+      }
+    }
+
+    yield {
+      done: true,
+      usage: {
+        input_tokens: inputTokens,
+        output_tokens: outputTokens || estimateTokens(accumulated),
+        reasoning_tokens: reasoningTokens
+      }
+    };
+  }
+}
