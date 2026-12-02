@@ -15,8 +15,8 @@ Typical RAG demos either require local GPU/Docker stacks, expose user queries to
 
 | Submission Reference | Link / Status |
 | --- | --- |
+| **Live Application URL** | [https://rag-tau-eight.vercel.app/](https://rag-tau-eight.vercel.app/) |
 | **Public GitHub Repository** | [https://github.com/chauhanaman41/RAG](https://github.com/chauhanaman41/RAG) |
-| **Live Application URL** | *Pending Vercel deployment (requires owner Vercel login / GitHub import — see Section 14)* |
 | **Intended Use Case** | Non-commercial research, study notes, contract/policy review, and daily document Q&A |
 
 ---
@@ -374,11 +374,10 @@ All `POST`/`PATCH`/`DELETE` routes validate `Origin`/`Referer` CSRF headers, enf
 
 ## 14. Deployment
 
-- **Hosting & Serverless Config:** Designed for **Vercel Hobby** (`apps/web/vercel.json` targets `iad1`, `maxDuration = 60`, daily cron `0 3 * * *` hitting `/api/cron/purge`).
+- **Live Deployment:** [https://rag-tau-eight.vercel.app/](https://rag-tau-eight.vercel.app/) (verified HTTP `200` on `/api/providers`), hosted on **Vercel Hobby** (`apps/web/vercel.json` targets `iad1`, `maxDuration = 60`, daily cron `0 3 * * *` hitting `/api/cron/purge`).
 - **Security & Connectivity:**
   - All provider keys (`QDRANT_*`, `CF_*`, `UPSTASH_*`, `GEMINI_*`, `GROQ_*`, `SESSION_SECRET`, `CRON_SECRET`) are server-only environment variables (`productionBrowserSourceMaps: false`, `x-goog-api-key` header auth, `timingSafeEqual` cron auth, error URL/secret scrubbing).
-  - Configure `NEXT_PUBLIC_APP_URL` to your deployed `https://...vercel.app` URL so `Secure` cookies and `Origin`/`Referer` CSRF validation match production.
-- **Current Hosting Status:** Verified locally in production `next start` mode connected to live Qdrant Cloud, Cloudflare Workers AI, Upstash Redis, Gemini, and Groq. Deploying to a public `vercel.app` URL requires authenticating Vercel (`npx vercel login` or importing `https://github.com/chauhanaman41/RAG` in the Vercel Dashboard) and adding the server environment variables.
+  - `NEXT_PUBLIC_APP_URL` is configured to `https://rag-tau-eight.vercel.app` in Vercel Environment Variables so `Secure` cookies and `Origin`/`Referer` CSRF validation match production.
 
 ---
 
@@ -406,7 +405,7 @@ All `POST`/`PATCH`/`DELETE` routes validate `Origin`/`Referer` CSRF headers, enf
 
 ## 17. Submission Links
 
-- **Live Application URL:** *(Deploy `https://github.com/chauhanaman41/RAG` on Vercel and paste the resulting `https://*.vercel.app` URL here)*
+- **Live Application URL:** [https://rag-tau-eight.vercel.app/](https://rag-tau-eight.vercel.app/)
 - **Public GitHub Repository:** [https://github.com/chauhanaman41/RAG](https://github.com/chauhanaman41/RAG)
 - **Resume:** *(Add public resume URL)*
 - **Architecture Diagram:** [Section 2 — System Architecture](#2-system-architecture)
