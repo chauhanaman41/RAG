@@ -1,4 +1,23 @@
-import { cleanExtractedText, stripFileExtension, type ParsedBlock } from "@inkwell/core";
+import {
+  cleanExtractedText,
+  splitTextIntoVirtualSections,
+  stripFileExtension,
+  type ParsedBlock
+} from "@inkwell/core";
+
+export const MAX_UPLOAD_FILE_BYTES = 15 * 1024 * 1024;
+
+export function classifyPdfError(err: unknown, fileName: string): Error {
+  const name =
+    err && typeof err === "object" && "name" in err ? String((err as { name: unknown }).name) : "";
+  const msg = err instanceof Error ? err.message : String(err);
+  if (name === "PasswordException" || /password/i.test(msg)) {
+    return new Error(
+      `"${fileName}" is password-protected. Please remove the password and upload an unlocked PDF.`
+    );
+  }
+  return new Error(`Could not read PDF "${fileName}": the file appears corrupted or invalid.`);
+}
 
 export interface ParsedPageText {
   page: number;
@@ -31,6 +50,7 @@ export interface PdfPageProxyLike {
 export interface PdfDocumentProxyLike {
   numPages: number;
   getPage(pageNumber: number): Promise<PdfPageProxyLike>;
+  destroy?: () => Promise<void>;
 }
 
 interface PositionedItem {
@@ -186,32 +206,56 @@ export async function parseBrowserFile(file: File): Promise<ParsedFileResult> {
   const title = stripFileExtension(name);
   const lower = name.toLowerCase();
 
+  if (file.size > MAX_UPLOAD_FILE_BYTES) {
+    throw new Error(
+      `File too large: "${name}" (${(file.size / (1024 * 1024)).toFixed(1)} MB) exceeds the 15 MB file limit.`
+    );
+  }
+
   if (lower.endsWith(".pdf")) {
-    const pdfjs = await import("pdfjs-dist");
-    pdfjs.GlobalWorkerOptions.workerSrc = "/pdf.worker.min.mjs";
-    const bytes = new Uint8Array(await file.arrayBuffer());
-    const doc = await pdfjs.getDocument({
-      data: bytes,
-      isEvalSupported: false,
-      cMapUrl: "/cmaps/",
-      cMapPacked: true,
-      standardFontDataUrl: "/standard_fonts/"
-    }).promise;
-    return extractPdfFromDocument(doc as unknown as PdfDocumentProxyLike, name);
+    let doc: (PdfDocumentProxyLike & { destroy?: () => Promise<void> }) | null = null;
+    try {
+      const pdfjs = await import("pdfjs-dist");
+      if (typeof window !== "undefined") {
+        pdfjs.GlobalWorkerOptions.workerSrc = "/pdf.worker.min.mjs";
+      }
+      const bytes = new Uint8Array(await file.arrayBuffer());
+      const loadingTask = pdfjs.getDocument({
+        data: bytes,
+        isEvalSupported: false,
+        cMapUrl: "/cmaps/",
+        cMapPacked: true,
+        standardFontDataUrl: "/standard_fonts/"
+      });
+      doc = (await loadingTask.promise) as unknown as PdfDocumentProxyLike;
+      return await extractPdfFromDocument(doc, name);
+    } catch (err) {
+      throw classifyPdfError(err, name);
+    } finally {
+      await doc?.destroy?.().catch(() => {});
+    }
   }
 
   if (lower.endsWith(".docx")) {
-    const mammoth = await import("mammoth");
-    const buf = await file.arrayBuffer();
-    const res = await mammoth.extractRawText({ arrayBuffer: buf });
-    const text = cleanExtractedText(res.value);
-    return {
-      title,
-      text,
-      pagesMap: text ? { "1": text } : {},
-      pageCount: null,
-      charCount: text.length
-    };
+    try {
+      const mammoth = await import("mammoth");
+      const buf = await file.arrayBuffer();
+      const input =
+        typeof window === "undefined" && typeof Buffer !== "undefined"
+          ? { buffer: Buffer.from(buf) }
+          : { arrayBuffer: buf };
+      const res = await mammoth.extractRawText(input as unknown as { arrayBuffer: ArrayBuffer });
+      const text = cleanExtractedText(res.value);
+      return {
+        title,
+        text,
+        pagesMap: splitTextIntoVirtualSections(text),
+        pageCount: null,
+        charCount: text.length
+      };
+    } catch {
+      throw new Error(`Could not read DOCX "${name}": the file appears corrupted or invalid.`);
+    }
   }
 
   if (lower.endsWith(".md") || lower.endsWith(".txt")) {
@@ -220,7 +264,7 @@ export async function parseBrowserFile(file: File): Promise<ParsedFileResult> {
     return {
       title,
       text,
-      pagesMap: text ? { "1": text } : {},
+      pagesMap: splitTextIntoVirtualSections(text),
       pageCount: null,
       charCount: text.length
     };

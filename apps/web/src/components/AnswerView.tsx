@@ -6,6 +6,11 @@ import { parseAnswerOutput, stripStreamingFences, type RetrievedSource } from "@
 import type { QueryRunState } from "@/lib/sse-reducer";
 import { SketchViz } from "./SketchViz";
 
+function formatSourceLocation(src: RetrievedSource): string {
+  const num = src.page ?? 1;
+  return src.is_paginated === false ? `section ${num}` : `p. ${num}`;
+}
+
 export function AnswerView({
   state,
   onRetry,
@@ -54,7 +59,7 @@ export function AnswerView({
                   <button
                     type="button"
                     className="cite-pill"
-                    aria-label={src ? `Citation ${idx}: ${src.doc_title} (p. ${src.page ?? 1})` : `Citation ${idx}`}
+                    aria-label={src ? `Citation ${idx}: ${src.doc_title} (${formatSourceLocation(src)})` : `Citation ${idx}`}
                     onClick={() => src && onSelectCitation(src)}
                   >
                     [{idx}]
@@ -88,7 +93,7 @@ export function AnswerView({
                 onClick={() => onSelectCitation(src)}
               >
                 <span>
-                  [{src.index}] {src.doc_title} (p. {src.page ?? 1})
+                  [{src.index}] {src.doc_title} ({formatSourceLocation(src)})
                 </span>
               </button>
             ))}

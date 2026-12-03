@@ -57,16 +57,17 @@ export function SourcesPanel({
     async function renderPdf() {
       setPdfNotice("");
       const canvas = canvasRef.current;
-      if (!canvas || !selectedSource || !selectedSource.page) return;
+      if (!canvas || !selectedSource || !selectedSource.page || selectedSource.is_paginated === false) return;
       const orig = await getOriginalFile(selectedSource.doc_id);
       if (!orig || !orig.name.toLowerCase().endsWith(".pdf")) {
         if (!cancelled) setPdfNotice("Original PDF not stored in browser IndexedDB for this session.");
         return;
       }
+      let doc: { getPage(n: number): Promise<any>; destroy?: () => Promise<void> } | null = null;
       try {
         const pdfjs = await import("pdfjs-dist");
         pdfjs.GlobalWorkerOptions.workerSrc = "/pdf.worker.min.mjs";
-        const doc = await pdfjs.getDocument({
+        doc = await pdfjs.getDocument({
           data: new Uint8Array(orig.bytes),
           isEvalSupported: false,
           cMapUrl: "/cmaps/",
@@ -82,6 +83,8 @@ export function SourcesPanel({
         await page.render({ canvasContext: ctx, viewport }).promise;
       } catch {
         if (!cancelled) setPdfNotice("Could not render PDF page preview.");
+      } finally {
+        await doc?.destroy?.().catch(() => {});
       }
     }
     void renderPdf();
@@ -124,7 +127,11 @@ export function SourcesPanel({
                       <span className="badge mono">[{s.index}]</span>
                       <FileText size={14} aria-hidden="true" style={{ color: "var(--ink-muted)", flexShrink: 0 }} />
                       <strong style={{ fontSize: "0.86rem", wordBreak: "break-word" }}>{s.doc_title}</strong>
-                      {s.page && <span className="muted">p. {s.page}</span>}
+                      {s.page && (
+                        <span className="muted">
+                          {s.is_paginated === false ? `section ${s.page}` : `p. ${s.page}`}
+                        </span>
+                      )}
                     </div>
                   </div>
                   <span className="badge" style={{ flexShrink: 0 }}>
@@ -160,7 +167,7 @@ export function SourcesPanel({
                     </button>
                   )}
 
-                  {s.page && (
+                  {s.page && s.is_paginated !== false && (
                     <button
                       type="button"
                       className="btn"
@@ -178,7 +185,7 @@ export function SourcesPanel({
         </ul>
       )}
 
-      {selectedSource?.page && (
+      {selectedSource?.page && selectedSource.is_paginated !== false && (
         <div className="card" style={{ marginTop: 12 }}>
           <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 8 }}>
             <strong style={{ fontSize: "0.86rem" }}>

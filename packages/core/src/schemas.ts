@@ -162,6 +162,7 @@ export interface RetrievedSource {
   text: string;
   heading_path: string[];
   page?: number | null;
+  is_paginated?: boolean;
   bbox?: BBox | null;
   highlight_start: number;
   highlight_end: number;

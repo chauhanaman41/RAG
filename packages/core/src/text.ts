@@ -23,6 +23,77 @@ export function cleanExtractedText(raw: string): string {
     .trim();
 }
 
+/**
+ * Splits plain text / DOCX / MD / pasted notes into numbered virtual sections
+ * (~targetChars each, respecting paragraph boundaries) so non-PDF uploads support
+ * granular citations (`section N`) without giant single-blob payloads.
+ */
+export function splitTextIntoVirtualSections(
+  rawText: string,
+  targetChars = 2500
+): Record<string, string> {
+  const text = rawText.trim();
+  if (!text) return {};
+
+  const cap = Math.max(400, targetChars);
+  const rawParagraphs = text
+    .split(/\n{2,}/)
+    .map((p) => p.trim())
+    .filter(Boolean);
+
+  // Break any oversized single paragraph on newline or whitespace near cap
+  const units: string[] = [];
+  for (const para of rawParagraphs) {
+    if (para.length <= cap) {
+      units.push(para);
+      continue;
+    }
+    const lines = para.split("\n").map((l) => l.trimEnd()).filter(Boolean);
+    if (lines.length > 1 && lines.every((l) => l.length <= cap)) {
+      let buf = "";
+      for (const line of lines) {
+        if (buf && buf.length + 1 + line.length > cap) {
+          units.push(buf);
+          buf = line;
+        } else {
+          buf = buf ? `${buf}\n${line}` : line;
+        }
+      }
+      if (buf) units.push(buf);
+      continue;
+    }
+    let pos = 0;
+    while (pos < para.length) {
+      let end = Math.min(para.length, pos + cap);
+      if (end < para.length) {
+        const minCut = pos + Math.floor(cap * 0.5);
+        const spaceAt = para.lastIndexOf(" ", end);
+        if (spaceAt >= minCut) end = spaceAt;
+      }
+      const slice = para.slice(pos, end).trim();
+      if (slice) units.push(slice);
+      pos = end;
+      while (pos < para.length && para[pos] === " ") pos++;
+    }
+  }
+
+  const sections: Record<string, string> = {};
+  let secIdx = 1;
+  let current = "";
+  for (const unit of units) {
+    if (current && current.length + 2 + unit.length > cap) {
+      sections[String(secIdx++)] = current;
+      current = unit;
+    } else {
+      current = current ? `${current}\n\n${unit}` : unit;
+    }
+  }
+  if (current) {
+    sections[String(secIdx)] = current;
+  }
+  return sections;
+}
+
 export function stripFileExtension(fileName: string): string {
   const trimmed = fileName.trim();
   if (!trimmed) return "Untitled";

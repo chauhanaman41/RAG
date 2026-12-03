@@ -3,6 +3,7 @@ import {
   getConfig,
   MAX_WORKSPACE_CHARS,
   sha256Hex,
+  splitTextIntoVirtualSections,
   stripFileExtension,
   type UnifiedIngestInput
 } from "@inkwell/core";
@@ -103,7 +104,11 @@ export async function runUnifiedIngest(params: {
   }
 
   if (Object.keys(cleanedPages).length === 0) {
-    cleanedPages["1"] = fullText;
+    if (input.page_count === null || input.page_count === undefined) {
+      Object.assign(cleanedPages, splitTextIntoVirtualSections(fullText));
+    } else {
+      cleanedPages["1"] = fullText;
+    }
   }
 
   const charCount = fullText.length;

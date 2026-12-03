@@ -187,3 +187,113 @@ test("Milestone 7: clean UI, scanned PDF rejection, dedup, persistence, cited an
   }
   await expect(page.getByText("Workspace Docs (0)")).toBeVisible({ timeout: 15_000 });
 });
+
+test("W7: browser DOCX, MD, TXT, corrupt PDF/DOCX error paths, and section citation labels", async ({ page }, testInfo) => {
+  if (testInfo.project.name !== "chromium-desktop") {
+    test.skip();
+    return;
+  }
+  test.setTimeout(60_000);
+  await page.goto("/");
+  await page.getByRole("button", { name: /dismiss privacy notice/i }).click();
+
+  const fileInput = page.locator('input[type="file"]');
+
+  // 1. Corrupt PDF shows clear error, 0 docs added
+  await fileInput.setInputFiles({
+    name: "corrupt-file.pdf",
+    mimeType: "application/pdf",
+    buffer: Buffer.from("not-a-valid-pdf-stream")
+  });
+  await expect(page.getByText(/Could not read PDF "corrupt-file\.pdf": the file appears corrupted or invalid\./i)).toBeVisible({
+    timeout: 15_000
+  });
+  await expect(page.getByText("Workspace Docs (0)")).toBeVisible();
+
+  // 2. Corrupt DOCX shows clear error, 0 docs added
+  await fileInput.setInputFiles({
+    name: "corrupt-file.docx",
+    mimeType: "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+    buffer: Buffer.from("not-a-valid-docx-zip")
+  });
+  await expect(page.getByText(/Could not read DOCX "corrupt-file\.docx": the file appears corrupted or invalid\./i)).toBeVisible({
+    timeout: 15_000
+  });
+  await expect(page.getByText("Workspace Docs (0)")).toBeVisible();
+
+  // 3. Real DOCX fixture (6,378 chars -> multiple virtual sections)
+  await fileInput.setInputFiles(path.resolve(__dirname, "../../../tests/fixtures/sample.docx"));
+  await expect(page.getByText(/Uploaded "sample"/i)).toBeVisible({ timeout: 20_000 });
+
+  // 4. Real MD and TXT files
+  await fileInput.setInputFiles({
+    name: "guide.md",
+    mimeType: "text/markdown",
+    buffer: Buffer.from("# Title\n\nFirst markdown paragraph.\n\nSecond paragraph with 85% coverage.")
+  });
+  await expect(page.getByText(/Uploaded "guide"/i)).toBeVisible({ timeout: 15_000 });
+
+  await fileInput.setInputFiles({
+    name: "plain.txt",
+    mimeType: "text/plain",
+    buffer: Buffer.from("Plain text paragraph one.\n\nPlain text paragraph two.")
+  });
+  await expect(page.getByText(/Uploaded "plain"/i)).toBeVisible({ timeout: 15_000 });
+  await expect(page.getByText("Workspace Docs (3)")).toBeVisible();
+
+  // 5. Verify section N citation label in UI for non-PDF document (mocked /api/query SSE response)
+  await page.route("**/api/query", async (route) => {
+    const events = [
+      { type: "router", llm_provider: "gemini", llm_model: "gemini-2.5-flash" },
+      {
+        type: "sources",
+        sources: [
+          {
+            index: 1,
+            chunk_id: "doc_sample::p2",
+            doc_id: "doc_sample",
+            doc_title: "sample",
+            text: "Special token DOCX_SEC_TWELVE metric is 42.5 Mbps.",
+            heading_path: ["Section 2"],
+            page: 2,
+            is_paginated: false,
+            bbox: null,
+            highlight_start: 0,
+            highlight_end: 30,
+            why: "sample, section 2"
+          }
+        ]
+      },
+      { type: "answer.delta", delta: "Bandwidth measured 42.5 Mbps [1]." },
+      {
+        type: "done",
+        answerable: "yes",
+        confidence: 1,
+        llm_calls_used: 1,
+        actual_cost_usd: 0,
+        shadow_cost_usd: 0,
+        cache_hit: false,
+        total_ms: 42
+      }
+    ];
+    const body = events.map((ev) => `data: ${JSON.stringify(ev)}\n\n`).join("");
+    await route.fulfill({
+      status: 200,
+      headers: { "content-type": "text/event-stream; charset=utf-8" },
+      body
+    });
+  });
+
+  await page.getByRole("textbox", { name: "Question" }).fill("What is the DOCX bandwidth metric?");
+  await page.getByRole("button", { name: /^ask$/i }).click();
+  const answerRegion = page.getByRole("region", { name: /^answer$/i });
+  await expect(answerRegion).toContainText("sample (section 2)", { timeout: 15_000 });
+  await expect(page.getByRole("region", { name: /retrieved sources/i })).toContainText("section 2");
+
+  // Cleanup
+  await page.unroute("**/api/query");
+  await page.getByRole("button", { name: /settings and data controls/i }).click();
+  await page.getByRole("button", { name: /delete my data/i }).click();
+  await page.getByRole("button", { name: /yes, erase everything/i }).click();
+  await expect(page.getByText("Workspace Docs (0)")).toBeVisible({ timeout: 15_000 });
+});

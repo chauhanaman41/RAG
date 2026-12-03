@@ -1,0 +1,153 @@
+import fs from "node:fs";
+import path from "node:path";
+import { describe, expect, it } from "vitest";
+import { ProviderRouter, runQueryPipeline, runUnifiedIngest, type LLMClient } from "@inkwell/providers";
+import { classifyPdfError, parseBrowserFile } from "@/lib/file-parser";
+
+describe("W7: file format parsing, virtual sections, error paths, and section vs page citations", () => {
+  it("splits multi-paragraph DOCX, MD, and TXT into ~2,500-char virtual sections with pageCount null", async () => {
+    const docxPath = path.resolve(process.cwd(), "tests/fixtures/sample.docx");
+    const docxBuf = fs.readFileSync(docxPath);
+    const docxFile = new File([docxBuf], "architecture-notes.docx", {
+      type: "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+    });
+    const parsedDocx = await parseBrowserFile(docxFile);
+
+    expect(parsedDocx.title).toBe("architecture-notes");
+    expect(parsedDocx.pageCount).toBeNull();
+    expect(parsedDocx.charCount).toBeGreaterThan(5_000);
+    expect(parsedDocx.text).toContain("DOCX_SEC_TWELVE");
+    expect(Object.keys(parsedDocx.pagesMap).length).toBeGreaterThanOrEqual(2);
+    expect(Object.values(parsedDocx.pagesMap).join("\n\n")).toContain("DOCX_SEC_TWELVE");
+    for (const secText of Object.values(parsedDocx.pagesMap)) {
+      expect(secText.length).toBeLessThanOrEqual(2_700);
+    }
+
+    const mdParagraphs = Array.from({ length: 12 }, (_, idx) =>
+      `## Heading ${idx + 1}\n${"Markdown section paragraph text with technical benchmark numbers 128 ms and 99.9% SLA. ".repeat(6)}`
+    ).join("\n\n");
+    const mdFile = new File([mdParagraphs], "runbook.v2.md", { type: "text/markdown" });
+    const parsedMd = await parseBrowserFile(mdFile);
+    expect(parsedMd.title).toBe("runbook.v2");
+    expect(parsedMd.pageCount).toBeNull();
+    expect(Object.keys(parsedMd.pagesMap).length).toBeGreaterThanOrEqual(2);
+
+    const txtFile = new File([mdParagraphs], "notes.txt", { type: "text/plain" });
+    const parsedTxt = await parseBrowserFile(txtFile);
+    expect(parsedTxt.title).toBe("notes");
+    expect(parsedTxt.pageCount).toBeNull();
+    expect(Object.keys(parsedTxt.pagesMap).length).toBeGreaterThanOrEqual(2);
+  });
+
+  it("splits pasted multi-paragraph text into virtual sections on unified ingest and labels citations section N vs p. N", async () => {
+    const pastedParagraphs = Array.from({ length: 12 }, (_, idx) =>
+      `Section note ${idx + 1}: Checkpoints saved every 60 seconds with ${100 + idx} active partitions. `.repeat(5)
+    ).join("\n\n");
+
+    const mockGemini: LLMClient = {
+      id: "gemini",
+      model: "gemini-2.5-flash",
+      async *streamChat() {
+        yield {
+          delta: JSON.stringify({
+            found: true,
+            answer: "Checkpoints run in section 2 [1] and PDF rule holds [2].",
+            citations: [
+              { doc: "Pasted Notes", page: 2 },
+              { doc: "Guide", page: 2 }
+            ],
+            visual: null
+          })
+        };
+        yield { done: true, usage: { input_tokens: 90, output_tokens: 25, reasoning_tokens: 0 } };
+      }
+    };
+
+    const router = new ProviderRouter({ llms: { gemini: mockGemini } });
+    const pasteRes = await runUnifiedIngest({
+      router,
+      sessionId: "sess_w7_sec",
+      ip: "127.0.0.1",
+      input: {
+        title: "Pasted Notes",
+        workspace_id: "default",
+        text: pastedParagraphs,
+        page_count: null,
+        source_type: "paste"
+      }
+    });
+    expect(pasteRes.ok).toBe(true);
+    const storedPaste = await router.state.getDocumentContent("sess_w7_sec", pasteRes.document!.id);
+    expect(storedPaste?.page_count).toBeNull();
+    expect(Object.keys(storedPaste?.pages ?? {}).length).toBeGreaterThanOrEqual(2);
+
+    const pdfRes = await runUnifiedIngest({
+      router,
+      sessionId: "sess_w7_sec",
+      ip: "127.0.0.1",
+      input: {
+        title: "Guide.pdf",
+        workspace_id: "default",
+        page_count: 2,
+        pages: { "1": "Intro page.", "2": "PDF rule holds across cluster restarts." },
+        source_type: "pdf"
+      }
+    });
+    expect(pdfRes.ok).toBe(true);
+
+    const events = [];
+    for await (const ev of runQueryPipeline({
+      router,
+      sessionId: "sess_w7_sec",
+      ip: "127.0.0.1",
+      countryCode: "US",
+      request: { q: "Explain checkpoints and PDF rules", workspace: "default", pinned_doc_ids: [] }
+    })) {
+      events.push(ev);
+    }
+
+    const srcEv = events.find((e) => e.type === "sources");
+    expect(srcEv && srcEv.type === "sources").toBe(true);
+    if (srcEv && srcEv.type === "sources") {
+      expect(srcEv.sources.length).toBe(2);
+      const pasteCite = srcEv.sources.find((s) => s.doc_title === "Pasted Notes")!;
+      const pdfCite = srcEv.sources.find((s) => s.doc_title === "Guide")!;
+      expect(pasteCite.is_paginated).toBe(false);
+      expect(pasteCite.why).toContain("section 2");
+      expect(pasteCite.heading_path[0]).toBe("Section 2");
+      expect(pdfCite.is_paginated).toBe(true);
+      expect(pdfCite.why).toContain("page 2");
+      expect(pdfCite.heading_path[0]).toBe("Page 2");
+    }
+  });
+
+  it("produces clear errors for corrupt DOCX, >15 MB file, empty TXT, and unsupported extensions", async () => {
+    const corruptDocx = new File([Buffer.from("definitely-not-a-zip-archive")], "broken.docx", {
+      type: "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+    });
+    await expect(parseBrowserFile(corruptDocx)).rejects.toThrow(/corrupted or invalid/i);
+
+    const oversized = new File(["tiny"], "huge.txt", { type: "text/plain" });
+    Object.defineProperty(oversized, "size", { value: 16 * 1024 * 1024 });
+    await expect(parseBrowserFile(oversized)).rejects.toThrow(/exceeds the 15 MB/i);
+
+    const emptyTxt = new File(["   \n\t  "], "empty.txt", { type: "text/plain" });
+    const parsedEmpty = await parseBrowserFile(emptyTxt);
+    expect(parsedEmpty.charCount).toBe(0);
+
+    const unsupported = new File(["a,b\n1,2"], "table.csv", { type: "text/csv" });
+    await expect(parseBrowserFile(unsupported)).rejects.toThrow(/Unsupported file type/i);
+
+    const pwErr = classifyPdfError(
+      Object.assign(new Error("No password given"), { name: "PasswordException" }),
+      "secret.pdf"
+    );
+    expect(pwErr.message).toMatch(/password-protected/i);
+
+    const badPdfErr = classifyPdfError(
+      Object.assign(new Error("Invalid PDF structure"), { name: "InvalidPDFException" }),
+      "corrupt.pdf"
+    );
+    expect(badPdfErr.message).toMatch(/corrupted or invalid/i);
+  });
+});

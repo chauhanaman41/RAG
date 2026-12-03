@@ -384,18 +384,20 @@ function verifyCitations(
     indexMap.set(rawIndex, newIndex);
 
     const span = findBestSpan(pageText, query);
+    const isPaginated = matched.content.page_count !== null;
     verifiedSources.push({
       index: newIndex,
       chunk_id: `${matched.content.id}::p${cit.page}`,
       doc_id: matched.content.id,
       doc_title: matched.content.title,
       text: pageText,
-      heading_path: [`Page ${cit.page}`],
+      heading_path: [`${isPaginated ? "Page" : "Section"} ${cit.page}`],
       page: cit.page,
+      is_paginated: isPaginated,
       bbox: null,
       highlight_start: span.start,
       highlight_end: span.end,
-      why: `${matched.content.title}, page ${cit.page}`
+      why: `${matched.content.title}, ${isPaginated ? "page" : "section"} ${cit.page}`
     });
   }
 
@@ -534,6 +536,7 @@ export async function* runQueryPipeline(params: {
         text: p1 || `${d.content.title}: ${d.content.page_count ?? "N/A"} pages, ${d.content.char_count} chars`,
         heading_path: ["Metadata"],
         page: 1,
+        is_paginated: d.content.page_count !== null,
         bbox: null,
         highlight_start: 0,
         highlight_end: Math.min(p1.length, 160),
