@@ -58,6 +58,8 @@ interface DocDto {
 
 interface ProviderConfigStatus {
   redis?: boolean;
+  storage?: boolean;
+  session_secret?: boolean;
   gemini?: boolean;
   groq?: boolean;
   has_llm?: boolean;
@@ -139,7 +141,10 @@ export function InkwellApp() {
           if (cur) setActiveWsId(cur.id);
         }
       } else {
-        setNotebookError(`Failed to sync workspace from server (HTTP ${nbRes.status}).`);
+        const errBody = (await nbRes.json().catch(() => null)) as { error?: string } | null;
+        setNotebookError(
+          errBody?.error || `Failed to sync workspace from server (HTTP ${nbRes.status}).`
+        );
       }
 
       if (provRes.ok) {

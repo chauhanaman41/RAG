@@ -1,7 +1,7 @@
 import { buildPrivacyNotices, getConfig } from "@inkwell/core";
 import { getSharedRouter } from "@inkwell/providers";
 import { NextResponse } from "next/server";
-import { hasCronAuth } from "@/lib/http";
+import { hasConfiguredStorage, hasCronAuth, hasValidSessionSecret } from "@/lib/http";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -12,8 +12,17 @@ export async function GET(req: Request) {
   const status = await router.getStatus(isOwner);
   const cfg = getConfig();
 
+  const configured = {
+    ...(typeof status.configured === "object" && status.configured !== null
+      ? (status.configured as Record<string, unknown>)
+      : {}),
+    storage: hasConfiguredStorage(router),
+    session_secret: hasValidSessionSecret()
+  };
+
   const res = NextResponse.json({
     ...status,
+    configured,
     privacy_notices: buildPrivacyNotices(cfg.providers),
     limits: {
       payload_bounds: cfg.limits.payload_bounds,

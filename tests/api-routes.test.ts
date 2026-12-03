@@ -1,6 +1,6 @@
 import fs from "node:fs";
 import path from "node:path";
-import { beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { MAX_WORKSPACE_CHARS, sanitizeErrorMessage, sha256Hex, type SSEEvent } from "@inkwell/core";
 import { MemoryStateStore, ProviderRouter, type LLMClient } from "@inkwell/providers";
 import { GET as getNotebook, DELETE as deleteNotebook } from "../apps/web/src/app/api/notebook/route";
@@ -22,12 +22,17 @@ function cookieFrom(res: Response): string {
 
 describe("Next.js API contract, unified ingest, Redis persistence, 300k cap & purge", () => {
   beforeEach(() => {
-    process.env.CRON_SECRET = "test-cron-secret-32chars-minimum";
-    process.env.SESSION_SECRET = "test-session-secret-32chars-min";
-    process.env.NEXT_PUBLIC_APP_URL = "http://localhost:3000";
+    vi.stubEnv("CRON_SECRET", "test-cron-secret-32chars-minimum");
+    vi.stubEnv("SESSION_SECRET", "test-session-secret-32chars-minimum");
+    vi.stubEnv("NEXT_PUBLIC_APP_URL", "http://localhost:3000");
     globalThis.__inkwellRouter = new ProviderRouter({
       state: new MemoryStateStore()
     });
+  });
+
+  afterEach(() => {
+    vi.unstubAllEnvs();
+    globalThis.__inkwellRouter = undefined;
   });
 
   it("blocks EEA/UK/CH geo requests and cross-origin CSRF mutations", async () => {
@@ -267,9 +272,9 @@ describe("Next.js API contract, unified ingest, Redis persistence, 300k cap & pu
   });
 
   it("never leaks secrets in /api/providers, error sanitizers, or .env.example", async () => {
-    process.env.UPSTASH_REDIS_REST_TOKEN = "gQAAAAAAfakeUpstashToken12345";
-    process.env.GEMINI_API_KEY = "AQ.Ab8fakeGeminiKey12345";
-    process.env.GROQ_API_KEY = "gsk_fakeGroqKey12345";
+    vi.stubEnv("UPSTASH_REDIS_REST_TOKEN", "gQAAAAAAfakeUpstashToken12345");
+    vi.stubEnv("GEMINI_API_KEY", "AQ.Ab8fakeGeminiKey12345");
+    vi.stubEnv("GROQ_API_KEY", "gsk_fakeGroqKey12345");
 
     const pubText = await (await getProviders(new Request("http://localhost:3000/api/providers"))).text();
     const ownerText = await (
@@ -497,5 +502,92 @@ describe("Next.js API contract, unified ingest, Redis persistence, 300k cap & pu
     expect(llmCalls).toBe(4);
     // And deleting Session A's cache prefix removes 0 remaining keys (already wiped)
     expect(await state.delByPrefix(`cache:${sessIdA}:`)).toBe(0);
+  });
+
+  it("enforces W6 production safety: 503 on VERCEL without Redis or 32+ char SESSION_SECRET, local fallback without VERCEL, and cookie tamper/isolation guards", async () => {
+    // 1. On VERCEL without Redis or valid SESSION_SECRET -> 503 "Storage not configured" + providers booleans
+    vi.stubEnv("VERCEL", "1");
+    vi.stubEnv("UPSTASH_REDIS_REST_URL", "");
+    vi.stubEnv("UPSTASH_REDIS_REST_TOKEN", "");
+    vi.stubEnv("SESSION_SECRET", "");
+    globalThis.__inkwellRouter = undefined;
+
+    const nbMissing = await getNotebook(new Request("http://localhost:3000/api/notebook"));
+    expect(nbMissing.status).toBe(503);
+    const nbMissingJson = (await nbMissing.json()) as { error?: string };
+    expect(nbMissingJson.error).toMatch(/Storage not configured/i);
+
+    const ingMissing = await postIngest(
+      new Request("http://localhost:3000/api/ingest", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ title: "A.txt", workspace_id: "default", text: "hello" })
+      })
+    );
+    expect(ingMissing.status).toBe(503);
+
+    const qMissing = await postQuery(
+      new Request("http://localhost:3000/api/query", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ q: "hello", workspace: "default" })
+      })
+    );
+    expect(qMissing.status).toBe(503);
+
+    const provMissing = (await (await getProviders(new Request("http://localhost:3000/api/providers"))).json()) as {
+      configured?: { storage?: boolean; session_secret?: boolean };
+    };
+    expect(provMissing.configured?.storage).toBe(false);
+    expect(provMissing.configured?.session_secret).toBe(false);
+
+    // Short (<32 chars) SESSION_SECRET on VERCEL must also fail closed even with a MemoryStateStore test router
+    vi.stubEnv("SESSION_SECRET", "too-short-secret");
+    globalThis.__inkwellRouter = new ProviderRouter({ state: new MemoryStateStore() });
+    const nbShortSecret = await getNotebook(new Request("http://localhost:3000/api/notebook"));
+    expect(nbShortSecret.status).toBe(503);
+    const provShort = (await (await getProviders(new Request("http://localhost:3000/api/providers"))).json()) as {
+      configured?: { session_secret?: boolean };
+    };
+    expect(provShort.configured?.session_secret).toBe(false);
+
+    // 2. Non-VERCEL local dev/test without Redis or SESSION_SECRET stays 200 (never breaks local E2E/CI)
+    vi.stubEnv("VERCEL", "");
+    vi.stubEnv("SESSION_SECRET", "");
+    globalThis.__inkwellRouter = undefined;
+
+    const nbLocalA = await getNotebook(new Request("http://localhost:3000/api/notebook"));
+    expect(nbLocalA.status).toBe(200);
+    const cookieA = cookieFrom(nbLocalA);
+    expect(cookieA).toContain("inkwell_sid=");
+
+    await postIngest(
+      new Request("http://localhost:3000/api/ingest", {
+        method: "POST",
+        headers: { cookie: cookieA, "content-type": "application/json" },
+        body: JSON.stringify({
+          title: "Secret Note.txt",
+          workspace_id: "default",
+          text: "Private session A text"
+        })
+      })
+    );
+
+    // Tampered cookie must not access Session A's workspace (receives a new session cookie with 0 docs)
+    const tamperedCookie = `${cookieA.slice(0, -4)}${cookieA.endsWith("0000") ? "1111" : "0000"}`;
+    const nbTampered = await getNotebook(
+      new Request("http://localhost:3000/api/notebook", {
+        headers: { cookie: tamperedCookie }
+      })
+    );
+    expect(nbTampered.status).toBe(200);
+    const nbTamperedJson = (await nbTampered.json()) as { documents: unknown[]; session_id: string };
+    expect(nbTamperedJson.documents.length).toBe(0);
+    expect(cookieFrom(nbTampered)).toContain("inkwell_sid=");
+
+    // Independent Session B cannot see Session A's documents
+    const nbB = await getNotebook(new Request("http://localhost:3000/api/notebook"));
+    const nbBJson = (await nbB.json()) as { documents: unknown[] };
+    expect(nbBJson.documents.length).toBe(0);
   });
 });

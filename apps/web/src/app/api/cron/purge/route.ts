@@ -1,7 +1,7 @@
 import { getConfig } from "@inkwell/core";
 import { getSharedRouter } from "@inkwell/providers";
 import { NextResponse } from "next/server";
-import { hasCronAuth } from "@/lib/http";
+import { hasConfiguredStorage, hasCronAuth, isVercelRuntime } from "@/lib/http";
 
 export const runtime = "nodejs";
 export const maxDuration = 60;
@@ -12,6 +12,9 @@ export async function GET(req: Request) {
   }
 
   const router = getSharedRouter();
+  if (isVercelRuntime() && !hasConfiguredStorage(router)) {
+    return NextResponse.json({ error: "Storage not configured" }, { status: 503 });
+  }
   const ttlMs = getConfig().limits.session_advisory.ttl_days * 86400 * 1000;
   const now = Date.now();
   const sessionIds = await router.state.listSessionIds();
