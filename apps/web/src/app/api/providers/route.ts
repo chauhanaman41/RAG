@@ -4,6 +4,7 @@ import { NextResponse } from "next/server";
 import { hasCronAuth } from "@/lib/http";
 
 export const runtime = "nodejs";
+export const dynamic = "force-dynamic";
 
 export async function GET(req: Request) {
   const isOwner = hasCronAuth(req);
@@ -11,7 +12,7 @@ export async function GET(req: Request) {
   const status = await router.getStatus(isOwner);
   const cfg = getConfig();
 
-  return NextResponse.json({
+  const res = NextResponse.json({
     ...status,
     privacy_notices: buildPrivacyNotices(cfg.providers),
     reranker_defaults: cfg.providers.rerankers,
@@ -22,4 +23,6 @@ export async function GET(req: Request) {
       session_advisory: cfg.limits.session_advisory
     }
   });
+  res.headers.set("Cache-Control", "no-store");
+  return res;
 }

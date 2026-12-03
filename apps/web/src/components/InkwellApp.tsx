@@ -4,13 +4,13 @@ import { useCallback, useEffect, useReducer, useRef, useState } from "react";
 import {
   AlertCircle,
   FileText,
+  Info,
   PanelLeftClose,
   PanelLeftOpen,
   PanelRightClose,
   PanelRightOpen,
   Pin,
   Plus,
-  RotateCw,
   Settings,
   ShieldCheck,
   SlidersHorizontal,
@@ -20,6 +20,7 @@ import {
   X
 } from "lucide-react";
 import {
+  MAX_WORKSPACE_CHARS,
   TEMPLATES,
   type ChatTurn,
   type LabParams,
@@ -33,20 +34,9 @@ import {
 import { parseBrowserFile } from "@/lib/file-parser";
 import {
   clearAllLocalData,
-  clearAllPendingBatches,
-  clearPendingBatchesForDoc,
-  listPendingBatches,
-  queuePendingBatch,
-  removePendingBatch,
-  saveOriginalFile,
-  type PendingBatchRecord
+  saveOriginalFile
 } from "@/lib/idb";
 import { INITIAL_QUERY_STATE, queryReducer } from "@/lib/sse-reducer";
-import {
-  buildIngestBatches,
-  type WorkerChunkRequest,
-  type WorkerChunkResponse
-} from "@/lib/chunk-batches";
 import { AnswerView } from "./AnswerView";
 import { ExpertTools } from "./ExpertTools";
 import { PrivacyBanner } from "./PrivacyBanner";
@@ -62,12 +52,11 @@ interface WorkspaceDto {
 }
 
 interface DocDto {
+  id?: string;
   doc_id: string;
+  title?: string;
   doc_title: string;
   doc_hash: string;
-  template: TemplateId;
-  chunk_count: number;
-  total_tokens: number;
   page_count?: number | null;
   char_count?: number;
   workspace_ids: string[];
@@ -75,36 +64,11 @@ interface DocDto {
 }
 
 interface ProviderConfigStatus {
+  redis?: boolean;
+  gemini?: boolean;
+  groq?: boolean;
   llm_standard?: boolean;
   llm_private?: boolean;
-}
-
-async function runChunkWorker(req: WorkerChunkRequest): Promise<WorkerChunkResponse> {
-  if (typeof Worker !== "undefined") {
-    try {
-      return await new Promise<WorkerChunkResponse>((resolve, reject) => {
-        const w = new Worker(new URL("../workers/ingest.worker.ts", import.meta.url));
-        const timer = setTimeout(() => {
-          w.terminate();
-          reject(new Error("Worker timeout"));
-        }, 4_000);
-        w.onmessage = (ev: MessageEvent<WorkerChunkResponse>) => {
-          clearTimeout(timer);
-          w.terminate();
-          resolve(ev.data);
-        };
-        w.onerror = () => {
-          clearTimeout(timer);
-          w.terminate();
-          reject(new Error("Worker error"));
-        };
-        w.postMessage(req);
-      });
-    } catch {
-      // Fallback to direct async call if worker blocked
-    }
-  }
-  return buildIngestBatches(req);
 }
 
 export function InkwellApp() {
@@ -132,7 +96,8 @@ export function InkwellApp() {
   const [showNewWs, setShowNewWs] = useState(false);
   const [newWsName, setNewWsName] = useState("");
   const [wsInstructions, setWsInstructions] = useState("");
-  const [pendingBatches, setPendingBatches] = useState<PendingBatchRecord[]>([]);
+  const [maxWorkspaceChars, setMaxWorkspaceChars] = useState(MAX_WORKSPACE_CHARS);
+  const [notebookError, setNotebookError] = useState("");
 
   const [dragging, setDragging] = useState(false);
   const [showPaste, setShowPaste] = useState(false);
@@ -141,13 +106,9 @@ export function InkwellApp() {
   const [pasteText, setPasteText] = useState("");
   const [selectedTemplate, setSelectedTemplate] = useState<TemplateId | "auto">("auto");
   const [ingestStatus, setIngestStatus] = useState("");
+  const [dedupNotice, setDedupNotice] = useState("");
   const [ingestError, setIngestError] = useState("");
   const [ingesting, setIngesting] = useState(false);
-  const [optimisticDoc, setOptimisticDoc] = useState<{
-    doc_id: string;
-    doc_title: string;
-    progressLabel: string;
-  } | null>(null);
 
   const [question, setQuestion] = useState("");
   const [chatHistory, setChatHistory] = useState<ChatTurn[]>([]);
@@ -163,67 +124,63 @@ export function InkwellApp() {
   const lastQuestionRef = useRef("");
   const fileInputRef = useRef<HTMLInputElement | null>(null);
 
-  const syncPendingState = useCallback(async (serverDocs: DocDto[]) => {
-    const rawPending = await listPendingBatches();
-    const readyIds = new Set(
-      serverDocs.filter((d) => (d.status ?? "ready") === "ready").map((d) => d.doc_id)
-    );
-    const staleCutoff = Date.now() - 12 * 3600 * 1000;
-    const activePending: PendingBatchRecord[] = [];
-    for (const rec of rawPending) {
-      if (readyIds.has(rec.doc_id) || (rec.created_at && rec.created_at < staleCutoff)) {
-        await removePendingBatch(rec.doc_id, rec.batch.batch_index);
-      } else {
-        activePending.push(rec);
-      }
-    }
-    setPendingBatches(activePending);
-  }, []);
-
   const refreshNotebook = useCallback(async () => {
-    const [nbRes, provRes] = await Promise.all([
-      fetch("/api/notebook", { cache: "no-store" }),
-      fetch("/api/providers", { cache: "no-store" })
-    ]);
-    let loadedDocs: DocDto[] = [];
-    if (nbRes.ok) {
-      const nb = (await nbRes.json()) as {
-        evicted: boolean;
-        workspaces: WorkspaceDto[];
-        documents: DocDto[];
-      };
-      loadedDocs = nb.documents;
-      if (!hasCheckedEvictionRef.current) {
-        hasCheckedEvictionRef.current = true;
-        if (nb.evicted && nb.documents.length === 0) {
-          setEvictedBanner(true);
-        }
-      } else if (nb.documents.length > 0) {
-        setEvictedBanner(false);
-      }
-      setWorkspaces(nb.workspaces);
-      setDocuments(nb.documents);
-      const cur = nb.workspaces.find((w) => w.id === activeWsId) ?? nb.workspaces[0];
-      if (cur) {
-        setActiveWsId(cur.id);
-        setWsInstructions(cur.instructions);
-      }
-    }
-    await syncPendingState(loadedDocs);
+    try {
+      const [nbRes, provRes] = await Promise.all([
+        fetch("/api/notebook", { cache: "no-store" }),
+        fetch("/api/providers", { cache: "no-store" })
+      ]);
 
-    if (provRes.ok) {
-      const prov = (await provRes.json()) as {
-        privacy_notices: PrivacyNotices;
-        configured?: ProviderConfigStatus;
-      };
-      setNotices(prov.privacy_notices);
-      if (prov.configured) setConfiguredInfo(prov.configured);
-      if (typeof window !== "undefined") {
-        const ack = window.localStorage.getItem("inkwell_privacy_ack_v1");
-        if (!ack) setBannerOpen(true);
+      if (nbRes.ok) {
+        const nb = (await nbRes.json()) as {
+          evicted?: boolean;
+          workspaces?: WorkspaceDto[];
+          documents?: DocDto[];
+          max_workspace_chars?: number;
+        };
+        if (Array.isArray(nb.documents) && Array.isArray(nb.workspaces)) {
+          setNotebookError("");
+          if (!hasCheckedEvictionRef.current) {
+            hasCheckedEvictionRef.current = true;
+            if (nb.evicted && nb.documents.length === 0) {
+              setEvictedBanner(true);
+            }
+          } else if (nb.documents.length > 0) {
+            setEvictedBanner(false);
+          }
+          setWorkspaces(nb.workspaces);
+          setDocuments(nb.documents);
+          if (typeof nb.max_workspace_chars === "number") {
+            setMaxWorkspaceChars(nb.max_workspace_chars);
+          }
+          const cur = nb.workspaces.find((w) => w.id === activeWsId) ?? nb.workspaces[0];
+          if (cur) {
+            setActiveWsId(cur.id);
+            setWsInstructions(cur.instructions);
+          }
+        }
+      } else {
+        // One source of truth: never overwrite existing workspace docs with [] on server failure
+        setNotebookError(`Failed to sync workspace from server (HTTP ${nbRes.status}).`);
       }
+
+      if (provRes.ok) {
+        const prov = (await provRes.json()) as {
+          privacy_notices: PrivacyNotices;
+          configured?: ProviderConfigStatus;
+        };
+        setNotices(prov.privacy_notices);
+        if (prov.configured) setConfiguredInfo(prov.configured);
+        if (typeof window !== "undefined") {
+          const ack = window.localStorage.getItem("inkwell_privacy_ack_v1");
+          if (!ack) setBannerOpen(true);
+        }
+      }
+    } catch {
+      // Preserve current client state when network fails
+      setNotebookError("Network error loading workspace; keeping current state.");
     }
-  }, [activeWsId, syncPendingState]);
+  }, [activeWsId]);
 
   useEffect(() => {
     void refreshNotebook();
@@ -231,119 +188,80 @@ export function InkwellApp() {
 
   const activeWs = workspaces.find((w) => w.id === activeWsId) ?? workspaces[0];
   const wsDocs = documents.filter((d) => d.workspace_ids.includes(activeWsId));
+  const wsCharsUsed = wsDocs.reduce((sum, d) => sum + (d.char_count ?? 0), 0);
 
-  const sendBatchesToServer = async (
-    batches: WorkerChunkResponse["batches"],
-    docTitle: string
-  ) => {
-    for (let i = 0; i < batches.length; i++) {
-      const batch = batches[i]!;
-      await queuePendingBatch(batch.doc_id, batch);
-      setOptimisticDoc({
-        doc_id: batch.doc_id,
-        doc_title: docTitle,
-        progressLabel: `Batch ${i + 1}/${batches.length}`
-      });
+  const ingestUnifiedDocument = async (params: {
+    title: string;
+    text: string;
+    pagesMap?: Record<string, string>;
+    pageCount?: number | null;
+    sourceType: "pdf" | "docx" | "txt" | "md" | "paste";
+    originalFile?: File;
+  }) => {
+    if (!params.text.trim()) return;
+    setIngesting(true);
+    setIngestError("");
+    setDedupNotice("");
+    setEvictedBanner(false);
+    setIngestStatus(`Saving "${params.title}" to workspace...`);
 
+    try {
       const res = await fetch("/api/ingest", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(batch)
+        body: JSON.stringify({
+          title: params.title || "Pasted Note",
+          workspace_id: activeWsId,
+          text: params.text,
+          page_count: params.pageCount ?? null,
+          pages: params.pagesMap,
+          source_type: params.sourceType
+        })
       });
-      if (!res.ok || !res.body) {
-        const err = await res.json().catch(() => ({ error: `HTTP ${res.status}` }));
-        throw new Error(err.error ?? "Ingest failed");
-      }
-      const reader = res.body.getReader();
-      const dec = new TextDecoder();
-      let buf = "";
-      let batchErr: string | null = null;
-      while (true) {
-        const { value, done } = await reader.read();
-        if (done) break;
-        buf += dec.decode(value, { stream: true });
-        const lines = buf.split("\n");
-        buf = lines.pop() ?? "";
-        for (const line of lines) {
-          if (!line.trim()) continue;
-          const ev = JSON.parse(line) as { type: string; message?: string };
-          if (ev.type === "error") batchErr = ev.message ?? "Batch error";
-          if (ev.type === "progress") setIngestStatus(ev.message ?? "Embedding...");
-        }
-      }
-      if (batchErr) throw new Error(batchErr);
-      await removePendingBatch(batch.doc_id, batch.batch_index);
 
-      if (i === 0) {
-        await refreshNotebook();
+      const payload = (await res.json().catch(() => ({}))) as {
+        ok?: boolean;
+        error?: string;
+        message?: string;
+        deduplicated?: boolean;
+        document?: DocDto;
+      };
+
+      if (!res.ok || payload.ok === false) {
+        throw new Error(payload.error || payload.message || `Ingest failed (HTTP ${res.status})`);
       }
-    }
-  };
 
-  const ingestTextOrBlocks = async (
-    title: string,
-    text: string,
-    blocks?: WorkerChunkRequest["blocks"],
-    originalFile?: File,
-    docStats?: { pageCount?: number | null; charCount?: number }
-  ) => {
-    if (!text.trim()) return;
-    setIngesting(true);
-    setIngestError("");
-    setEvictedBanner(false);
-    setIngestStatus("Chunking in Web Worker...");
-    const docId = `doc_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`;
-    const resolvedTitle = title || "Pasted Note";
-    setOptimisticDoc({ doc_id: docId, doc_title: resolvedTitle, progressLabel: "Chunking..." });
-
-    try {
-      if (originalFile) {
+      const savedDoc = payload.document;
+      if (params.originalFile && params.sourceType === "pdf" && savedDoc) {
         await saveOriginalFile({
-          doc_id: docId,
-          name: originalFile.name,
-          mime: originalFile.type,
-          bytes: await originalFile.arrayBuffer(),
+          doc_id: savedDoc.id || savedDoc.doc_id,
+          name: params.originalFile.name,
+          mime: params.originalFile.type,
+          bytes: await params.originalFile.arrayBuffer(),
           saved_at: new Date().toISOString()
         });
       }
 
-      const workerOut = await runChunkWorker({
-        id: docId,
-        docId,
-        docTitle: resolvedTitle,
-        workspaceId: activeWsId,
-        template: selectedTemplate,
-        fileName: originalFile?.name,
-        text,
-        blocks,
-        pageCount: docStats?.pageCount ?? null,
-        charCount: docStats?.charCount ?? text.length
-      });
+      if (payload.deduplicated) {
+        setIngestStatus("");
+        setDedupNotice(
+          payload.message || `Already uploaded: "${params.title}" is already in this workspace.`
+        );
+      } else {
+        setIngestStatus(
+          payload.message ||
+            `Saved "${savedDoc?.title || params.title}" (${params.pageCount ? `${params.pageCount} pages, ` : ""}${params.text.length.toLocaleString()} chars).`
+        );
+      }
 
-      if (workerOut.error) throw new Error(workerOut.error);
-      await sendBatchesToServer(workerOut.batches, resolvedTitle);
-      await clearPendingBatchesForDoc(docId);
-
-      // Update local state immediately to 'ready' before server refresh completes
-      setDocuments((prev) =>
-        prev.map((d) => (d.doc_id === docId ? { ...d, status: "ready" } : d))
-      );
-      setIngestStatus(
-        workerOut.truncatedFrom
-          ? `Indexed ${workerOut.totalChunks} of ${workerOut.truncatedFrom} chunks (1,000-chunk cap; ${TEMPLATES[workerOut.template].label}).`
-          : `Indexed ${workerOut.totalChunks} chunks (${TEMPLATES[workerOut.template].label} template).`
-      );
       setPasteTitle("");
       setPasteText("");
       setShowPaste(false);
       await refreshNotebook();
     } catch (err) {
-      const msg = err instanceof Error ? err.message : "Ingest paused; batch kept in IndexedDB.";
-      setIngestError(msg);
       setIngestStatus("");
-      await refreshNotebook();
+      setIngestError(err instanceof Error ? err.message : "Upload failed");
     } finally {
-      setOptimisticDoc(null);
       setIngesting(false);
     }
   };
@@ -351,10 +269,19 @@ export function InkwellApp() {
   const handleSelectedFile = async (file: File) => {
     setIngesting(true);
     setIngestError("");
+    setDedupNotice("");
     setEvictedBanner(false);
     setIngestStatus(`Parsing ${file.name}...`);
     try {
-      const isPdf = file.name.toLowerCase().endsWith(".pdf");
+      const lower = file.name.toLowerCase();
+      const isPdf = lower.endsWith(".pdf");
+      const sourceType: "pdf" | "docx" | "txt" | "md" = isPdf
+        ? "pdf"
+        : lower.endsWith(".docx")
+          ? "docx"
+          : lower.endsWith(".md")
+            ? "md"
+            : "txt";
       const parsed = await parseBrowserFile(file);
       if ((isPdf && parsed.rawTextItemCount === 0) || !parsed.text.trim()) {
         setIngestStatus("");
@@ -364,9 +291,13 @@ export function InkwellApp() {
             : `No extractable text found in ${file.name}.`
         );
       } else {
-        await ingestTextOrBlocks(parsed.title, parsed.text, parsed.blocks, file, {
+        await ingestUnifiedDocument({
+          title: parsed.title,
+          text: parsed.text,
+          pagesMap: parsed.pagesMap,
           pageCount: parsed.pageCount,
-          charCount: parsed.charCount
+          sourceType,
+          originalFile: file
         });
       }
     } catch (err) {
@@ -376,32 +307,6 @@ export function InkwellApp() {
       setIngesting(false);
       if (fileInputRef.current) fileInputRef.current.value = "";
     }
-  };
-
-  const retryPendingBatches = async () => {
-    const pending = await listPendingBatches();
-    if (pending.length === 0) return;
-    setIngesting(true);
-    setIngestError("");
-    try {
-      await sendBatchesToServer(
-        pending.map((p) => p.batch),
-        pending[0]!.batch.doc_title
-      );
-      setIngestStatus("Retried pending batches successfully.");
-      await refreshNotebook();
-    } catch (err) {
-      setIngestError(err instanceof Error ? err.message : "Retry failed");
-      await refreshNotebook();
-    } finally {
-      setOptimisticDoc(null);
-      setIngesting(false);
-    }
-  };
-
-  const dismissPendingBatches = async () => {
-    await clearAllPendingBatches();
-    setPendingBatches([]);
   };
 
   const runEnrichSummaries = async () => {
@@ -519,9 +424,10 @@ export function InkwellApp() {
     await clearAllLocalData();
     setChatHistory([]);
     setPinnedDocIds([]);
-    setPendingBatches([]);
     setIngestStatus("");
+    setDedupNotice("");
     setIngestError("");
+    setNotebookError("");
     setEvictedBanner(false);
     setConfirmDeleteOpen(false);
     setSettingsOpen(false);
@@ -864,13 +770,13 @@ export function InkwellApp() {
             >
               <UploadCloud size={22} aria-hidden="true" style={{ color: "var(--accent)" }} />
               <span style={{ fontSize: "0.84rem", fontWeight: 500 }}>
-                Drop PDF, DOCX, CSV, MD, or click to browse
+                Drop PDF, DOCX, MD, TXT, or click to browse
               </span>
               <input
                 ref={fileInputRef}
                 type="file"
-                aria-label="Upload File (PDF, DOCX, CSV, HTML, MD, TXT)"
-                accept=".pdf,.docx,.csv,.tsv,.html,.htm,.md,.txt"
+                aria-label="Upload File (PDF, DOCX, MD, TXT)"
+                accept=".pdf,.docx,.md,.txt"
                 disabled={ingesting}
                 style={{ position: "absolute", width: 1, height: 1, opacity: 0, pointerEvents: "none" }}
                 onChange={(e) => {
@@ -944,9 +850,15 @@ export function InkwellApp() {
                   type="button"
                   className="btn btn-primary"
                   disabled={ingesting || !pasteText.trim()}
-                  onClick={() => void ingestTextOrBlocks(pasteTitle || "Pasted Note", pasteText)}
+                  onClick={() =>
+                    void ingestUnifiedDocument({
+                      title: pasteTitle.trim() || "Pasted Note",
+                      text: pasteText,
+                      sourceType: "paste"
+                    })
+                  }
                 >
-                  {ingesting ? "Indexing..." : "Index Pasted Text"}
+                  {ingesting ? "Saving..." : "Index Pasted Text"}
                 </button>
               </div>
             )}
@@ -954,6 +866,28 @@ export function InkwellApp() {
             {ingestStatus && (
               <div className="info-box" role="status" style={{ marginTop: 8, fontSize: "0.82rem" }}>
                 {ingestStatus}
+              </div>
+            )}
+
+            {dedupNotice && (
+              <div
+                className="banner banner-warn"
+                role="status"
+                style={{ marginTop: 8, fontSize: "0.82rem", display: "flex", justifyContent: "space-between", alignItems: "flex-start", gap: 6 }}
+              >
+                <div style={{ display: "flex", gap: 6, alignItems: "flex-start" }}>
+                  <Info size={16} aria-hidden="true" style={{ flexShrink: 0, marginTop: 2 }} />
+                  <span>{dedupNotice}</span>
+                </div>
+                <button
+                  type="button"
+                  className="btn-icon"
+                  style={{ minHeight: 28, minWidth: 28 }}
+                  onClick={() => setDedupNotice("")}
+                  aria-label="Dismiss duplicate notice"
+                >
+                  <X size={14} aria-hidden="true" />
+                </button>
               </div>
             )}
 
@@ -974,77 +908,45 @@ export function InkwellApp() {
                 </button>
               </div>
             )}
-
-            {pendingBatches.length > 0 && (
-              <div className="pill-row" style={{ marginTop: 8 }}>
-                <button
-                  type="button"
-                  className="btn"
-                  style={{ flex: 1, fontSize: "0.8rem" }}
-                  onClick={() => void retryPendingBatches()}
-                >
-                  <RotateCw size={14} aria-hidden="true" />
-                  <span>
-                    Retry {pendingBatches[0]!.batch.doc_title.slice(0, 18)} ({pendingBatches.length})
-                  </span>
-                </button>
-                <button
-                  type="button"
-                  className="btn-icon"
-                  style={{ minHeight: 38, minWidth: 38 }}
-                  onClick={() => void dismissPendingBatches()}
-                  aria-label="Dismiss pending batches"
-                  title="Discard unsent pending batches"
-                >
-                  <X size={15} aria-hidden="true" />
-                </button>
-              </div>
-            )}
           </section>
 
-          {/* Active Documents List */}
+          {/* Active Documents List (Single source of truth: server workspace) */}
           <section>
-            <h2 style={{ margin: "0 0 8px", fontSize: "0.9rem" }}>
-              Workspace Docs ({wsDocs.length + (optimisticDoc && !wsDocs.some((d) => d.doc_id === optimisticDoc.doc_id) ? 1 : 0)})
-            </h2>
+            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "baseline", marginBottom: 8, gap: 6 }}>
+              <h2 style={{ margin: 0, fontSize: "0.9rem" }}>
+                Workspace Docs ({wsDocs.length})
+              </h2>
+              <span className="muted mono" style={{ fontSize: "0.72rem" }}>
+                {wsCharsUsed.toLocaleString()} / {maxWorkspaceChars.toLocaleString()} ch
+              </span>
+            </div>
 
-            {optimisticDoc && !wsDocs.some((d) => d.doc_id === optimisticDoc.doc_id) && (
-              <div className="card" style={{ padding: 10, marginBottom: 8, background: "var(--accent-soft)" }}>
-                <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 6 }}>
-                  <span style={{ fontSize: "0.84rem", fontWeight: 600 }}>{optimisticDoc.doc_title}</span>
-                  <span className="badge badge-warn">{optimisticDoc.progressLabel}</span>
-                </div>
-              </div>
-            )}
-
-            {wsDocs.length === 0 && !optimisticDoc ? (
+            {wsDocs.length === 0 ? (
               <p className="muted" style={{ margin: 0 }}>No documents attached to this workspace.</p>
             ) : (
               <ul style={{ listStyle: "none", padding: 0, margin: 0, display: "grid", gap: 8 }}>
                 {wsDocs.map((d) => {
-                  const pinned = pinnedDocIds.includes(d.doc_id);
-                  const isUploadingThis = optimisticDoc?.doc_id === d.doc_id;
-                  const statusLabel = isUploadingThis ? optimisticDoc.progressLabel : (d.status ?? "ready");
-                  const isReady = !isUploadingThis && statusLabel === "ready";
+                  const docKey = d.id || d.doc_id;
+                  const docTitle = d.title || d.doc_title;
+                  const pinned = pinnedDocIds.includes(docKey);
                   return (
-                    <li key={d.doc_id} className="card" style={{ padding: 10 }}>
+                    <li key={docKey} className="card" style={{ padding: 10 }}>
                       <div style={{ display: "flex", justifyContent: "space-between", alignItems: "flex-start", gap: 6 }}>
                         <div style={{ display: "flex", alignItems: "center", gap: 6, minWidth: 0 }}>
                           <FileText size={14} aria-hidden="true" style={{ flexShrink: 0, color: "var(--ink-muted)" }} />
                           <span
-                            title={d.doc_title}
+                            title={docTitle}
                             style={{ fontWeight: 600, fontSize: "0.84rem", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}
                           >
-                            {d.doc_title}
+                            {docTitle}
                           </span>
                         </div>
-                        <span className={`badge ${isReady ? "badge-ready" : "badge-warn"}`}>
-                          {statusLabel}
-                        </span>
+                        <span className="badge badge-ready">ready</span>
                       </div>
 
                       <div className="muted" style={{ fontSize: "0.76rem", marginTop: 3 }}>
-                        {d.chunk_count} chunks{d.page_count ? ` · ${d.page_count}p` : ""} · {d.template}
+                        {d.page_count ? `${d.page_count} pages · ` : ""}
+                        {(d.char_count ?? 0).toLocaleString()} chars
                       </div>
 
                       <div className="pill-row" style={{ marginTop: 6 }}>
@@ -1060,7 +962,7 @@ export function InkwellApp() {
                           }}
                           onClick={() =>
                             setPinnedDocIds((prev) =>
-                              pinned ? prev.filter((id) => id !== d.doc_id) : [...prev, d.doc_id]
+                              pinned ? prev.filter((id) => id !== docKey) : [...prev, docKey]
                             )
                           }
                         >
@@ -1078,7 +980,7 @@ export function InkwellApp() {
                               body: JSON.stringify({
                                 action: "detach",
                                 workspace_id: activeWsId,
-                                doc_id: d.doc_id
+                                doc_id: docKey
                               })
                             });
                             await refreshNotebook();
@@ -1092,8 +994,7 @@ export function InkwellApp() {
                           style={{ minHeight: 34, padding: "2px 8px", fontSize: "0.76rem", color: "var(--danger)" }}
                           title="Delete document permanently"
                           onClick={async () => {
-                            await clearPendingBatchesForDoc(d.doc_id);
-                            await fetch(`/api/notebook?doc_id=${encodeURIComponent(d.doc_id)}`, {
+                            await fetch(`/api/notebook?doc_id=${encodeURIComponent(docKey)}`, {
                               method: "DELETE"
                             });
                             await refreshNotebook();
@@ -1147,6 +1048,21 @@ export function InkwellApp() {
           aria-label="Ask a question and view answer"
           className={`pane-center ${mobilePane !== "notebook" ? "pane-hidden-mobile" : ""}`}
         >
+          {notebookError && (
+            <div className="banner banner-error" role="alert" style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8 }}>
+              <span>{notebookError}</span>
+              <button
+                type="button"
+                className="btn-icon"
+                style={{ minHeight: 28, minWidth: 28 }}
+                onClick={() => setNotebookError("")}
+                aria-label="Dismiss workspace sync error"
+              >
+                <X size={14} aria-hidden="true" />
+              </button>
+            </div>
+          )}
+
           {evictedBanner && (
             <div className="banner banner-warn" role="status" style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8 }}>
               <span>Your previous notebook expired after 7 days of inactivity and was cleared.</span>

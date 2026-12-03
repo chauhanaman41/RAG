@@ -1,10 +1,12 @@
-import { getConfig, IngestBatchSchema } from "@inkwell/core";
-import { runIngestPipeline } from "@inkwell/providers";
+import { UnifiedIngestSchema } from "@inkwell/core";
+import { runUnifiedIngest } from "@inkwell/providers";
 import { NextResponse } from "next/server";
-import { ndjsonResponse, prepareRequest, sanitizePublicError, withSessionCookie } from "@/lib/http";
+import { prepareRequest, sanitizePublicError, withSessionCookie } from "@/lib/http";
 
 export const runtime = "nodejs";
 export const maxDuration = 60;
+
+const MAX_REQUEST_BYTES = 1_500_000;
 
 export async function POST(req: Request) {
   try {
@@ -12,12 +14,11 @@ export async function POST(req: Request) {
     if (!prep.ok) return prep.response;
     const { ctx } = prep;
 
-    const maxBytes = getConfig().limits.payload_bounds.batch_max_bytes;
     const rawBody = await req.text();
-    if (Buffer.byteLength(rawBody, "utf8") > maxBytes) {
+    if (Buffer.byteLength(rawBody, "utf8") > MAX_REQUEST_BYTES) {
       return withSessionCookie(
         NextResponse.json(
-          { error: `Batch exceeds ${maxBytes} byte limit` },
+          { error: "Upload request exceeds maximum 1.5 MB payload size." },
           { status: 413 }
         ),
         ctx
@@ -34,25 +35,35 @@ export async function POST(req: Request) {
       );
     }
 
-    const parsed = IngestBatchSchema.safeParse(parsedJson);
+    const parsed = UnifiedIngestSchema.safeParse(parsedJson);
     if (!parsed.success) {
       return withSessionCookie(
         NextResponse.json(
-          { error: "Invalid ingest batch", details: parsed.error.flatten() },
+          { error: "Invalid ingest payload", details: parsed.error.flatten() },
           { status: 400 }
         ),
         ctx
       );
     }
 
-    return ndjsonResponse(
-      () =>
-        runIngestPipeline({
-          router: ctx.router,
-          sessionId: ctx.sessionId,
-          ip: ctx.ip,
-          batch: parsed.data
-        }),
+    const result = await runUnifiedIngest({
+      router: ctx.router,
+      sessionId: ctx.sessionId,
+      ip: ctx.ip,
+      input: parsed.data
+    });
+
+    const body = result.ok
+      ? result
+      : {
+          error: result.message,
+          deduplicated: result.deduplicated,
+          workspace_chars: result.workspace_chars,
+          max_workspace_chars: result.max_workspace_chars
+        };
+
+    return withSessionCookie(
+      NextResponse.json(body, { status: result.status }),
       ctx
     );
   } catch (err) {

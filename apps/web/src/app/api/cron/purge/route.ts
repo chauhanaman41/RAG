@@ -22,32 +22,18 @@ export async function GET(req: Request) {
     if (!meta) continue;
     const lastActive = Date.parse(meta.last_active_at);
     if (!Number.isFinite(lastActive) || now - lastActive > ttlMs) {
-      await router.vector.deletePoints(sid);
       await router.state.deleteSessionMeta(sid);
       purgedCount++;
     }
   }
 
-  let heartbeat = { ok: false, latency_ms: 0 };
-  try {
-    await router.vector.ensureCollection();
-    heartbeat = await router.vector.heartbeat();
-  } catch {
-    heartbeat = { ok: false, latency_ms: -1 };
-  }
-
   const timestamp = new Date(now).toISOString();
-  if (heartbeat.ok) {
-    await router.state.setJson("cron:last_heartbeat_at", timestamp, 30 * 86400);
-  }
   await router.state.setJson("cron:last_purge_at", timestamp, 30 * 86400);
 
   return NextResponse.json({
-    ok: heartbeat.ok,
+    ok: true,
     purged_sessions: purgedCount,
     checked_sessions: sessionIds.length,
-    heartbeat,
-    last_heartbeat_at: heartbeat.ok ? timestamp : null,
     last_purge_at: timestamp
   });
 }

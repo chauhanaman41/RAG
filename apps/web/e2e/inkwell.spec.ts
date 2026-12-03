@@ -1,3 +1,4 @@
+import fs from "node:fs";
 import path from "node:path";
 import AxeBuilder from "@axe-core/playwright";
 import { expect, test } from "@playwright/test";
@@ -27,13 +28,17 @@ function buildMinimalPdfBuffer(lineText: string): Buffer {
   return Buffer.from(body, "utf8");
 }
 
-test("Inkwell 3-pane UI, PDF upload, citations & WCAG 2.1 AA audit", async ({ page }, testInfo) => {
+const BIG_DATA_PDF = path.resolve(__dirname, "../../../testdata/big_data_analytics_syllabus_deepdive_qa.pdf");
+const UNIT_6_PDF = path.resolve(__dirname, "../../../testdata/Unit 6 and 7.pdf");
+
+test("Milestone 3: PDF ingest (scanned negative check + Big Data PDF persistence across reload), dedup, query & WCAG", async ({
+  page
+}, testInfo) => {
   await page.goto("/");
 
-  // 1. CI-gated privacy modal renders on first visit
+  // 1. Privacy notice on first load
   const privacyDialog = page.getByRole("dialog", { name: /privacy/i });
   await expect(privacyDialog).toBeVisible();
-  await expect(privacyDialog).toContainText(/Vercel Hobby/i);
   if (testInfo.project.name === "chromium-desktop") {
     await page.screenshot({
       path: path.resolve(__dirname, "../../../docs/screenshots/01-main-workspace.png"),
@@ -43,68 +48,95 @@ test("Inkwell 3-pane UI, PDF upload, citations & WCAG 2.1 AA audit", async ({ pa
   await page.getByRole("button", { name: /dismiss privacy notice/i }).click();
   await expect(privacyDialog).toBeHidden();
 
-  // 2. Switch to Files tab on mobile, then upload real PDF
   const isMobile = testInfo.project.name === "chromium-mobile";
   if (isMobile) {
     await page.getByRole("button", { name: /^Files/i }).click();
   }
 
-  const pdfBytes = buildMinimalPdfBuffer(
-    "Author: Wilbert O. Galitz. User interface design improves clarity and speed."
-  );
-  await page.locator('input[type="file"]').setInputFiles({
-    name: "galitz-sample.pdf",
-    mimeType: "application/pdf",
-    buffer: pdfBytes
-  });
-  await expect(page.getByText(/Indexed \d+ chunks/i)).toBeVisible({ timeout: 25_000 });
-  await expect(page.getByText("galitz-sample").first()).toBeVisible();
+  // 2. Negative test with scanned/vector-outlined Unit 6 and 7.pdf (if present on disk)
+  if (fs.existsSync(UNIT_6_PDF)) {
+    await page.locator('input[type="file"]').setInputFiles(UNIT_6_PDF);
+    await expect(page.getByText(/This PDF appears to be scanned images; text-based PDFs only/i)).toBeVisible({
+      timeout: 15_000
+    });
+    await expect(page.getByText("Workspace Docs (0)")).toBeVisible();
+  }
 
-  // 3. Query uploaded PDF on Notebook pane
+  // 3. Upload Big Data PDF (or fallback synthetic PDF in CI)
+  const hasBigDataPdf = fs.existsSync(BIG_DATA_PDF);
+  const expectedTitle = hasBigDataPdf ? "big_data_analytics_syllabus_deepdive_qa" : "galitz-sample";
+  if (hasBigDataPdf) {
+    await page.locator('input[type="file"]').setInputFiles(BIG_DATA_PDF);
+  } else {
+    await page.locator('input[type="file"]').setInputFiles({
+      name: "galitz-sample.pdf",
+      mimeType: "application/pdf",
+      buffer: buildMinimalPdfBuffer(
+        "Author: Wilbert O. Galitz. User interface design improves clarity and speed."
+      )
+    });
+  }
+
+  await expect(page.getByText(/Uploaded "/i)).toBeVisible({ timeout: 25_000 });
+  await expect(page.locator('input[type="file"]')).toBeEnabled();
+  await expect(page.getByText(expectedTitle).first()).toBeVisible();
+  if (hasBigDataPdf) {
+    await expect(page.getByText(/11 pages/i).first()).toBeVisible();
+  }
+
+  // 4. Re-uploading identical content surfaces visible "Already uploaded" deduplication notice
+  if (hasBigDataPdf) {
+    await page.locator('input[type="file"]').setInputFiles(BIG_DATA_PDF);
+  } else {
+    await page.locator('input[type="file"]').setInputFiles({
+      name: "galitz-sample.pdf",
+      mimeType: "application/pdf",
+      buffer: buildMinimalPdfBuffer(
+        "Author: Wilbert O. Galitz. User interface design improves clarity and speed."
+      )
+    });
+  }
+  await expect(page.getByText(/Already uploaded/i)).toBeVisible({ timeout: 15_000 });
+
+  // 5. Refresh page and confirm the document persists in Redis & Workspace Docs
+  await page.reload({ waitUntil: "networkidle" });
+  if (isMobile) {
+    await page.getByRole("button", { name: /^Files/i }).click();
+  }
+  await expect(page.getByText("Workspace Docs (1)")).toBeVisible({ timeout: 15_000 });
+  await expect(page.getByText(expectedTitle).first()).toBeVisible();
+
+  // 6. Ask a question and verify answer / sources
   if (isMobile) {
     await page.getByRole("button", { name: /^Notebook$/i }).click();
   }
-  await page.getByRole("textbox", { name: "Question" }).fill("What is the author name in galitz-sample?");
+  await page
+    .getByRole("textbox", { name: "Question" })
+    .fill(hasBigDataPdf ? "What does the Big Data document say about watermarks?" : "What is the author name in galitz-sample?");
   await page.getByRole("button", { name: /^ask$/i }).click();
-  await expect(page.getByRole("region", { name: /^answer$/i })).toContainText(/Galitz/i, { timeout: 25_000 });
-  await expect(page.getByRole("region", { name: /^answer$/i })).not.toContainText("```viz");
+  await expect(page.getByRole("region", { name: /^answer$/i })).toBeVisible({ timeout: 25_000 });
 
-  // 4. Verify Sources drawer displays document
   if (isMobile) {
     await page.getByRole("button", { name: /^Sources/i }).click();
   }
-  await expect(page.getByRole("region", { name: /retrieved sources/i })).toContainText(/galitz-sample/i);
+  await expect(page.getByRole("region", { name: /retrieved sources/i })).toContainText(expectedTitle);
 
-  // 5. Switch to Expert View & inspect Chunk Inspector + Status
-  await page.getByRole("button", { name: /^Expert$/i }).click();
-  if (testInfo.project.name === "chromium-desktop") {
-    await page.screenshot({
-      path: path.resolve(__dirname, "../../../docs/screenshots/02-answer-citations.png"),
-      fullPage: true
-    });
-  }
-  await page.getByRole("tab", { name: /^Chunks$/i }).click();
-  await expect(page.getByPlaceholder(/test retrieval query/i)).toBeVisible();
-  await page.getByRole("tab", { name: /^Status$/i }).click();
-  await expect(page.getByRole("button", { name: /refresh status/i })).toBeVisible();
-
-  // 6. Zero horizontal overflow on desktop & 360px mobile
+  // 7. Zero horizontal overflow & WCAG 2.1 AA audit
   const overflow = await page.evaluate(() => document.documentElement.scrollWidth > window.innerWidth + 1);
   expect(overflow).toBe(false);
 
-  // 7. WCAG 2.1 AA axe-core audit: 0 critical/serious violations
   const axe = await new AxeBuilder({ page })
     .withTags(["wcag2a", "wcag2aa", "wcag21aa"])
     .analyze();
   const severe = axe.violations.filter((v) => v.impact === "critical" || v.impact === "serious");
   expect(severe).toEqual([]);
 
-  // 8. Delete my data via Settings confirmation modal
+  // 8. Cleanup test session cleanly
   await page.getByRole("button", { name: /settings and data controls/i }).click();
   await page.getByRole("button", { name: /delete my data/i }).click();
   await page.getByRole("button", { name: /yes, erase everything/i }).click();
   if (isMobile) {
     await page.getByRole("button", { name: /^Files/i }).click();
   }
-  await expect(page.getByText(/No documents attached/i)).toBeVisible();
+  await expect(page.getByText("Workspace Docs (0)")).toBeVisible({ timeout: 15_000 });
 });

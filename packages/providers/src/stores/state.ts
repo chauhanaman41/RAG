@@ -1,5 +1,5 @@
 import { getConfig } from "@inkwell/core";
-import type { SessionMeta, StateStore, ReserveResult } from "../types";
+import type { ReserveResult, SessionMeta, StateStore, StoredDocumentContent } from "../types";
 
 interface StoredEntry {
   value: unknown;
@@ -172,6 +172,12 @@ export class MemoryStateStore implements StateStore {
     const meta = (await this.getSessionMeta(sessionId)) ?? defaultSessionMeta(sessionId);
     meta.last_active_at = new Date().toISOString();
     await this.setJson(`session:${sessionId}`, meta, ttlDays * 86400);
+    for (const d of meta.documents) {
+      const existingDoc = await this.getDocumentContent(sessionId, d.id || d.doc_id);
+      if (existingDoc) {
+        await this.saveDocumentContent(sessionId, existingDoc, ttlDays);
+      }
+    }
     this.sessions.add(sessionId);
     return true;
   }
@@ -190,7 +196,24 @@ export class MemoryStateStore implements StateStore {
     this.sessions.delete(sessionId);
     await this.del(`session:${sessionId}`);
     await this.del(`touch:${sessionId}`);
+    await this.delByPrefix(`doc:${sessionId}:`);
     await this.delByPrefix(`cache:${sessionId}:`);
+  }
+
+  async saveDocumentContent(
+    sessionId: string,
+    doc: StoredDocumentContent,
+    ttlDays = getConfig().limits.session_advisory.ttl_days
+  ): Promise<void> {
+    await this.setJson(`doc:${sessionId}:${doc.id}`, doc, ttlDays * 86400);
+  }
+
+  async getDocumentContent(sessionId: string, docId: string): Promise<StoredDocumentContent | null> {
+    return this.getJson<StoredDocumentContent>(`doc:${sessionId}:${docId}`);
+  }
+
+  async deleteDocumentContent(sessionId: string, docId: string): Promise<void> {
+    await this.del(`doc:${sessionId}:${docId}`);
   }
 
   async listSessionIds(): Promise<string[]> {
@@ -382,6 +405,9 @@ export class UpstashStateStore implements StateStore {
     const meta = (await this.getSessionMeta(sessionId)) ?? defaultSessionMeta(sessionId);
     meta.last_active_at = new Date().toISOString();
     await this.saveSessionMeta(meta);
+    for (const d of meta.documents) {
+      await this.cmd(["EXPIRE", `doc:${sessionId}:${d.id || d.doc_id}`, ttlDays * 86400]).catch(() => null);
+    }
     return true;
   }
 
@@ -399,7 +425,24 @@ export class UpstashStateStore implements StateStore {
     await this.del(`session:${sessionId}`);
     await this.del(`touch:${sessionId}`);
     await this.cmd(["SREM", "sessions:index", sessionId]);
+    await this.delByPrefix(`doc:${sessionId}:`);
     await this.delByPrefix(`cache:${sessionId}:`);
+  }
+
+  async saveDocumentContent(
+    sessionId: string,
+    doc: StoredDocumentContent,
+    ttlDays = getConfig().limits.session_advisory.ttl_days
+  ): Promise<void> {
+    await this.setJson(`doc:${sessionId}:${doc.id}`, doc, ttlDays * 86400);
+  }
+
+  async getDocumentContent(sessionId: string, docId: string): Promise<StoredDocumentContent | null> {
+    return this.getJson<StoredDocumentContent>(`doc:${sessionId}:${docId}`);
+  }
+
+  async deleteDocumentContent(sessionId: string, docId: string): Promise<void> {
+    await this.del(`doc:${sessionId}:${docId}`);
   }
 
   async listSessionIds(): Promise<string[]> {

@@ -1,7 +1,5 @@
-import type { IngestBatch } from "@inkwell/core";
-
 const DB_NAME = "inkwell_local_v1";
-const DB_VERSION = 1;
+const DB_VERSION = 2;
 
 export interface StoredOriginalFile {
   doc_id: string;
@@ -9,13 +7,6 @@ export interface StoredOriginalFile {
   mime: string;
   bytes: ArrayBuffer;
   saved_at: string;
-}
-
-export interface PendingBatchRecord {
-  key: string;
-  doc_id: string;
-  created_at?: number;
-  batch: IngestBatch;
 }
 
 function openDb(): Promise<IDBDatabase> {
@@ -30,8 +21,8 @@ function openDb(): Promise<IDBDatabase> {
       if (!db.objectStoreNames.contains("originals")) {
         db.createObjectStore("originals", { keyPath: "doc_id" });
       }
-      if (!db.objectStoreNames.contains("pending_batches")) {
-        db.createObjectStore("pending_batches", { keyPath: "key" });
+      if (db.objectStoreNames.contains("pending_batches")) {
+        db.deleteObjectStore("pending_batches");
       }
     };
     req.onsuccess = () => resolve(req.result);
@@ -70,61 +61,9 @@ export async function getOriginalFile(docId: string): Promise<StoredOriginalFile
   }
 }
 
-export async function queuePendingBatch(docId: string, batch: IngestBatch): Promise<void> {
-  try {
-    const record: PendingBatchRecord = {
-      key: `${docId}::${batch.batch_index}`,
-      doc_id: docId,
-      created_at: Date.now(),
-      batch
-    };
-    await runTx("pending_batches", "readwrite", (s) => s.put(record));
-  } catch {
-    // Ignore
-  }
-}
-
-export async function removePendingBatch(docId: string, batchIndex: number): Promise<void> {
-  try {
-    await runTx("pending_batches", "readwrite", (s) => s.delete(`${docId}::${batchIndex}`));
-  } catch {
-    // Ignore
-  }
-}
-
-export async function clearPendingBatchesForDoc(docId: string): Promise<void> {
-  try {
-    const all = await listPendingBatches();
-    for (const rec of all) {
-      if (rec.doc_id === docId) {
-        await runTx("pending_batches", "readwrite", (s) => s.delete(rec.key));
-      }
-    }
-  } catch {
-    // Ignore
-  }
-}
-
-export async function clearAllPendingBatches(): Promise<void> {
-  try {
-    await runTx("pending_batches", "readwrite", (s) => s.clear());
-  } catch {
-    // Ignore
-  }
-}
-
-export async function listPendingBatches(): Promise<PendingBatchRecord[]> {
-  try {
-    return (await runTx<PendingBatchRecord[]>("pending_batches", "readonly", (s) => s.getAll())) ?? [];
-  } catch {
-    return [];
-  }
-}
-
 export async function clearAllLocalData(): Promise<void> {
   try {
     await runTx("originals", "readwrite", (s) => s.clear());
-    await runTx("pending_batches", "readwrite", (s) => s.clear());
   } catch {
     // Ignore
   }

@@ -10,6 +10,7 @@ export interface ParsedFileResult {
   text: string;
   blocks?: ParsedBlock[];
   pages?: ParsedPageText[];
+  pagesMap: Record<string, string>;
   pageCount: number | null;
   charCount: number;
   rawTextItemCount?: number;
@@ -164,11 +165,16 @@ export async function extractPdfFromDocument(
   }
 
   const joinedText = pages.map((p) => p.text).join("\n\n");
+  const pagesMap: Record<string, string> = {};
+  for (const p of pages) {
+    pagesMap[String(p.page)] = p.text;
+  }
   return {
     title,
     text: joinedText,
     blocks,
     pages,
+    pagesMap,
     pageCount: doc.numPages,
     charCount: joinedText.length,
     rawTextItemCount
@@ -199,32 +205,26 @@ export async function parseBrowserFile(file: File): Promise<ParsedFileResult> {
     const buf = await file.arrayBuffer();
     const res = await mammoth.extractRawText({ arrayBuffer: buf });
     const text = cleanExtractedText(res.value);
-    return { title, text, pageCount: null, charCount: text.length };
+    return {
+      title,
+      text,
+      pagesMap: text ? { "1": text } : {},
+      pageCount: null,
+      charCount: text.length
+    };
   }
 
-  if (lower.endsWith(".csv") || lower.endsWith(".tsv")) {
-    const Papa = (await import("papaparse")).default;
-    const raw = await file.text();
-    const parsed = Papa.parse<string[]>(raw, { skipEmptyLines: true });
-    const rows = parsed.data;
-    if (rows.length > 0) {
-      const header = `| ${rows[0]!.join(" | ")} |`;
-      const sep = `| ${rows[0]!.map(() => "---").join(" | ")} |`;
-      const body = rows.slice(1).map((r) => `| ${r.join(" | ")} |`);
-      const text = [header, sep, ...body].join("\n");
-      return { title, text, pageCount: null, charCount: text.length };
-    }
-    return { title, text: raw, pageCount: null, charCount: raw.length };
+  if (lower.endsWith(".md") || lower.endsWith(".txt")) {
+    const rawText = await file.text();
+    const text = cleanExtractedText(rawText);
+    return {
+      title,
+      text,
+      pagesMap: text ? { "1": text } : {},
+      pageCount: null,
+      charCount: text.length
+    };
   }
 
-  if (lower.endsWith(".html") || lower.endsWith(".htm")) {
-    const raw = await file.text();
-    const doc = new DOMParser().parseFromString(raw, "text/html");
-    doc.querySelectorAll("script,style,noscript").forEach((n) => n.remove());
-    const text = cleanExtractedText(doc.body.textContent ?? "");
-    return { title, text, pageCount: null, charCount: text.length };
-  }
-
-  const rawText = await file.text();
-  return { title, text: rawText, pageCount: null, charCount: rawText.length };
+  throw new Error(`Unsupported file type "${name}". Supported formats: PDF, DOCX, MD, TXT.`);
 }

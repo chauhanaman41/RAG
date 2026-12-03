@@ -25,7 +25,12 @@ async function probeUpdated(filePath) {
     })
   );
   for (const p of res.pages ?? []) {
-    console.log(`  Page ${p.page}: chars=${p.text.length} preview=${JSON.stringify(p.text.slice(0, 180))}`);
+    const dumpPages = (process.env.PROBE_FULL_PAGES || "").split(",").filter(Boolean).map(Number);
+    if (dumpPages.includes(p.page)) {
+      console.log(`  --- FULL PAGE ${p.page} ---\n${p.text}\n  --- END PAGE ${p.page} ---`);
+    } else {
+      console.log(`  Page ${p.page}: chars=${p.text.length} preview=${JSON.stringify(p.text.slice(0, 180))}`);
+    }
   }
   if ((res.pages?.length ?? 0) === 0) {
     console.log("  [RESULT] 0 extractable text items across all pages -> triggers scanned PDF error.");

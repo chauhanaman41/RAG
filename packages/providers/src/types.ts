@@ -18,16 +18,29 @@ export interface WorkspaceMeta {
 }
 
 export interface DocumentMeta {
+  id: string;
   doc_id: string;
+  title: string;
   doc_title: string;
   doc_hash: string;
-  template: TemplateId;
-  chunk_count: number;
-  total_tokens: number;
-  page_count?: number | null;
-  char_count?: number;
+  template?: TemplateId;
+  chunk_count?: number;
+  total_tokens?: number;
+  page_count: number | null;
+  char_count: number;
   workspace_ids: string[];
   status?: "indexing" | "ready" | "partial";
+  created_at: string;
+}
+
+export interface StoredDocumentContent {
+  id: string;
+  title: string;
+  doc_hash: string;
+  page_count: number | null;
+  char_count: number;
+  text: string;
+  pages: Record<string, string>;
   created_at: string;
 }
 
@@ -80,6 +93,9 @@ export interface StateStore {
   getSessionMeta(sessionId: string): Promise<SessionMeta | null>;
   saveSessionMeta(meta: SessionMeta): Promise<void>;
   deleteSessionMeta(sessionId: string): Promise<void>;
+  saveDocumentContent(sessionId: string, doc: StoredDocumentContent, ttlDays?: number): Promise<void>;
+  getDocumentContent(sessionId: string, docId: string): Promise<StoredDocumentContent | null>;
+  deleteDocumentContent(sessionId: string, docId: string): Promise<void>;
   listSessionIds(): Promise<string[]>;
 }
 

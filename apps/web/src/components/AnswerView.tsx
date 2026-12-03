@@ -70,7 +70,7 @@ export function AnswerView({
       <div className="card" style={{ padding: "28px 20px", textAlign: "center" }}>
         <p style={{ margin: 0, fontWeight: 600 }}>Ready to explore your sources</p>
         <p className="muted" style={{ margin: "6px 0 0" }}>
-          Drop a PDF, DOCX, CSV, or paste notes in the sidebar, then ask any question above.
+          Drop a PDF, DOCX, MD, or TXT file, or paste notes in the sidebar, then ask any question above.
         </p>
       </div>
     );

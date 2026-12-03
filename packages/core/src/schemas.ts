@@ -60,6 +60,18 @@ export const ChunkInputSchema = z.object({
 });
 export type ChunkInput = z.infer<typeof ChunkInputSchema>;
 
+export const MAX_WORKSPACE_CHARS = 300_000;
+
+export const UnifiedIngestSchema = z.object({
+  title: z.string().trim().min(1).max(256).transform(stripControlChars),
+  workspace_id: z.string().min(1).max(64).default("default"),
+  text: z.string().trim().min(1).max(600_000).transform(stripControlChars),
+  page_count: z.number().int().positive().nullable().optional(),
+  pages: z.record(z.string().regex(/^\d+$/), z.string().transform(stripControlChars)).optional(),
+  source_type: z.enum(["pdf", "docx", "txt", "md", "paste"]).default("paste")
+});
+export type UnifiedIngestInput = z.infer<typeof UnifiedIngestSchema>;
+
 export const IngestBatchSchema = z.object({
   doc_id: z.string().min(1).max(128),
   doc_title: z.string().min(1).max(256).transform(stripControlChars),

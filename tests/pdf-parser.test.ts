@@ -1,8 +1,8 @@
 import path from "node:path";
 import { describe, expect, it } from "vitest";
 import * as pdfjs from "pdfjs-dist/legacy/build/pdf.mjs";
-import { chunkDocument, sha256Hex, stripFileExtension } from "@inkwell/core";
-import { ProviderRouter, runIngestPipeline } from "@inkwell/providers";
+import { stripFileExtension } from "@inkwell/core";
+import { ProviderRouter, runUnifiedIngest } from "@inkwell/providers";
 import { extractPdfFromDocument, type PdfDocumentProxyLike } from "@/lib/file-parser";
 
 function buildMultiPagePdf(pagesLines: Array<Array<{ text: string; y: number }>>, metaTitle?: string): Uint8Array {
@@ -59,7 +59,7 @@ function buildMultiPagePdf(pagesLines: Array<Array<{ text: string; y: number }>>
 }
 
 describe("PDF extraction, line grouping, filename titles, and metadata persistence", () => {
-  it("groups lines by y-coordinate, preserves code/symbol rows, strips only file extension for title, and captures pageCount/charCount", async () => {
+  it("groups lines by y-coordinate, preserves code/symbol rows, strips only file extension for title, and persists per-page map", async () => {
     const pdfBytes = buildMultiPagePdf(
       [
         [
@@ -93,40 +93,30 @@ describe("PDF extraction, line grouping, filename titles, and metadata persisten
     expect(extracted.pages?.[0]?.text).toContain("Watermark rules in streaming joins\nSELECT explode(items) FROM logs -- SQL comment ~~~|||");
     expect(extracted.pages?.[1]?.text).toContain("Hive VARCHAR max is 65535 characters.");
 
-    // Verify page_count & char_count persist into SessionMeta via runIngestPipeline
-    const hash = await sha256Hex(extracted.text);
-    const { chunks } = chunkDocument({
-      docId: "doc_pdf_meta",
-      docTitle: extracted.title,
-      docHash: hash,
-      template: "general",
-      blocks: extracted.blocks
-    });
     const router = new ProviderRouter();
-    for await (const _ev of runIngestPipeline({
+    const res = await runUnifiedIngest({
       router,
       sessionId: "sess_pdf_meta",
       ip: "127.0.0.1",
-      batch: {
-        doc_id: "doc_pdf_meta",
-        doc_title: extracted.title,
-        doc_hash: hash,
+      input: {
+        title: extracted.title,
         workspace_id: "default",
-        template: "general",
+        text: extracted.text,
         page_count: extracted.pageCount,
-        char_count: extracted.charCount,
-        total_chunks: chunks.length,
-        batch_index: 0,
-        total_batches: 1,
-        chunks
+        pages: extracted.pagesMap,
+        source_type: "pdf"
       }
-    })) {
-      // consume stream
-    }
+    });
+
+    expect(res.ok).toBe(true);
     const session = await router.state.getSessionMeta("sess_pdf_meta");
-    expect(session?.documents[0]?.doc_title).toBe("-Ms4Z8jeH1Z5vmpXWfI");
+    expect(session?.documents[0]?.title).toBe("-Ms4Z8jeH1Z5vmpXWfI");
     expect(session?.documents[0]?.page_count).toBe(2);
     expect(session?.documents[0]?.char_count).toBe(extracted.charCount);
+
+    const stored = await router.state.getDocumentContent("sess_pdf_meta", res.document!.id);
+    expect(stored?.pages["1"]).toContain("SELECT explode(items)");
+    expect(stored?.pages["2"]).toContain("65535");
   });
 
   it("reports rawTextItemCount === 0 on PDFs with vector/image-only pages", async () => {
