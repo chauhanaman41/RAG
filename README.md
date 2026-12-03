@@ -1,6 +1,6 @@
 # Inkwell — Zero-Cost Document-Grounded Q&A Notebook
 
-[![Tests](https://img.shields.io/badge/Tests-44%20Vitest%20%2B%20Playwright%20WCAG-16a34a)](#6-testing-and-verification)
+[![Tests](https://img.shields.io/badge/Tests-45%20Vitest%20%2B%20Playwright%20WCAG-16a34a)](#6-testing-and-verification)
 [![Cost](https://img.shields.io/badge/Recurring%20Cost-%240.00-1d4ed8)](#5-free-tier-limits--capacity)
 
 Inkwell is a zero-cost, browser-parsed, strictly document-grounded Q&A web application built with Next.js 15, React 19, TypeScript, Upstash Redis, Google Gemini, and Groq.
@@ -100,7 +100,7 @@ npm run test:e2e
 npm run acceptance
 ```
 
-- **Vitest (`npm test`):** `44` tests across `5` files ([tests/core.test.ts](tests/core.test.ts): 14, [tests/providers-pipeline.test.ts](tests/providers-pipeline.test.ts): 16, [tests/api-routes.test.ts](tests/api-routes.test.ts): 9, [tests/file-formats.test.ts](tests/file-formats.test.ts): 3, [tests/pdf-parser.test.ts](tests/pdf-parser.test.ts): 2).
+- **Vitest (`npm test`):** `45` tests across `5` files ([tests/core.test.ts](tests/core.test.ts): 14, [tests/providers-pipeline.test.ts](tests/providers-pipeline.test.ts): 17, [tests/api-routes.test.ts](tests/api-routes.test.ts): 9, [tests/file-formats.test.ts](tests/file-formats.test.ts): 3, [tests/pdf-parser.test.ts](tests/pdf-parser.test.ts): 2).
 - **Playwright E2E & WCAG (`npm run test:e2e`):** `5 passed, 1 skipped` across `1280x800` desktop and `360x800` mobile verifying scanned & encrypted PDF rejection, DOCX/MD/TXT/corrupt-file handling, `section N` vs `p. N` labels, `table`/`bar`/`line`/`flow` visuals, per-document delete, zero overflow, `axe-core` WCAG 2.1 AA (`0` critical/serious violations), and `Delete my data`.
 - **Acceptance Harness (`npm run acceptance`):** Runs cases from `testdata/acceptance.json` and built-in checks against PDFs in `testdata/`; fails (`WEAK TEST`, non-zero exit) when a listed file is missing or `expect_found: true` has empty `must_include`. Currently `5/9` pass (`4/9` fail due to missing `testdata/Unit 6 and 7 (text).pdf` and empty `must_include`).
 

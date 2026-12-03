@@ -154,6 +154,19 @@ export async function extractPdfFromDocument(
   const pages: ParsedPageText[] = [];
   let rawTextItemCount = 0;
 
+  if (!doc || !Number.isFinite(doc.numPages) || doc.numPages < 1) {
+    return {
+      title,
+      text: "",
+      blocks,
+      pages,
+      pagesMap: {},
+      pageCount: 0,
+      charCount: 0,
+      rawTextItemCount: 0
+    };
+  }
+
   for (let p = 1; p <= doc.numPages; p++) {
     const page = await doc.getPage(p);
     const viewport = page.getViewport({ scale: 1 });
@@ -202,7 +215,13 @@ export async function extractPdfFromDocument(
 }
 
 export async function parseBrowserFile(file: File): Promise<ParsedFileResult> {
-  const name = file.name;
+  const name = file.name?.trim() ?? "";
+  if (!name) {
+    throw new Error("Invalid file: missing filename.");
+  }
+  if (!Number.isFinite(file.size) || file.size < 0) {
+    throw new Error(`Invalid file size for "${name}".`);
+  }
   const title = stripFileExtension(name);
   const lower = name.toLowerCase();
 

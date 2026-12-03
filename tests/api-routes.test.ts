@@ -742,13 +742,24 @@ describe("Next.js API contract, unified ingest, Redis persistence, 300k cap & pu
       })
     );
 
+    // Attach Doc A (10 chars) to ws2 as well -> workspace_stats[ws2] becomes 30, while total_chars stays deduplicated at 30 (not 40)
+    await postIngest(
+      new Request("http://localhost:3000/api/ingest", {
+        method: "POST",
+        headers: { cookie, "content-type": "application/json" },
+        body: JSON.stringify({ title: "A.txt", workspace_id: ws2.id, text: "1234567890" })
+      })
+    );
+
     const synced = (await (
       await getNotebook(new Request("http://localhost:3000/api/notebook", { headers: { cookie } }))
     ).json()) as {
+      total_chars: number;
       workspace_stats: Record<string, { doc_count: number; char_count: number }>;
     };
     expect(synced.workspace_stats.default).toEqual({ doc_count: 1, char_count: 10 });
-    expect(synced.workspace_stats[ws2.id]).toEqual({ doc_count: 1, char_count: 20 });
+    expect(synced.workspace_stats[ws2.id]).toEqual({ doc_count: 2, char_count: 30 });
+    expect(synced.total_chars).toBe(30);
   });
 
   it("W9: propagates AbortSignal from POST /api/query to LLM, stops within 1s, and skips cache write", async () => {

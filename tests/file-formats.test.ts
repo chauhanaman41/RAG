@@ -3,7 +3,7 @@ import path from "node:path";
 import { describe, expect, it } from "vitest";
 import * as pdfjs from "pdfjs-dist/legacy/build/pdf.mjs";
 import { ProviderRouter, runQueryPipeline, runUnifiedIngest, type LLMClient } from "@inkwell/providers";
-import { classifyPdfError, parseBrowserFile } from "@/lib/file-parser";
+import { classifyPdfError, extractPdfFromDocument, parseBrowserFile } from "@/lib/file-parser";
 
 function buildMinimalEncryptedPdfBuffer(): Uint8Array {
   const objs = [
@@ -182,5 +182,16 @@ describe("W7: file format parsing, virtual sections, error paths, and section vs
     }
     expect(caughtPdfErr).not.toBeNull();
     expect(classifyPdfError(caughtPdfErr, "encrypted.pdf").message).toMatch(/password-protected/i);
+
+    // Zero-page PDF proxy & empty filename validation
+    const zeroPages = await extractPdfFromDocument(
+      { numPages: 0, getPage: async () => { throw new Error("unused"); } },
+      "zero.pdf"
+    );
+    expect(zeroPages.charCount).toBe(0);
+    expect(zeroPages.pageCount).toBe(0);
+
+    const noName = new File(["hello"], "", { type: "text/plain" });
+    await expect(parseBrowserFile(noName)).rejects.toThrow(/missing filename/i);
   });
 });

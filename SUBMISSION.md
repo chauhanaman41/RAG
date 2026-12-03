@@ -28,7 +28,7 @@
 
 ## 4. Verification Results (Real Measured Runs)
 - **Typechecks & CI (`npm run typecheck`, `apps/web` typecheck, `npm run ci:check`):** `0` TypeScript errors; verified 4-provider register (`gemini`, `groq`, `upstash`, `vercel`), privacy notices, capacity config, and zero leaked secrets.
-- **Unit & Pipeline Suite (`npm test`):** **`44 / 44` passed** across 5 Vitest files (`tests/core.test.ts`: 14, `tests/providers-pipeline.test.ts`: 16, `tests/api-routes.test.ts`: 9, `tests/file-formats.test.ts`: 3, `tests/pdf-parser.test.ts`: 2).
+- **Unit & Pipeline Suite (`npm test`):** **`45 / 45` passed** across 5 Vitest files (`tests/core.test.ts`: 14, `tests/providers-pipeline.test.ts`: 17, `tests/api-routes.test.ts`: 9, `tests/file-formats.test.ts`: 3, `tests/pdf-parser.test.ts`: 2).
 - **Production Build (`npm run build`):** Succeeded cleanly (`8` routes, `/` bundle `86.1 kB`, First Load JS `189 kB`).
 - **Playwright E2E + Axe WCAG 2.1 AA (`npm run test:e2e`):** **`5 passed, 1 skipped`** (`59.6s`) across `1280x800` desktop and `360x800` mobile — verified scanned PDF rejection, DOCX/MD/TXT/corrupt-file handling, `section N` vs `p. N` labels, all 4 visuals (`table`, `bar`, `line`, `flow`), `0` horizontal overflow, `0` critical/serious WCAG violations, and `Delete my data`.
 - **Live Gemini Visual & Hardening Checks (`gemini-3.5-flash-lite`):** Produced grounded `table` (`4963ms`, `page 3–4`), `flow` (`3559ms`, `page 10`), full-document summary (`6301ms`, 11 citations), and resisted prompt-injection breakout (`hasInjected9999: false`).

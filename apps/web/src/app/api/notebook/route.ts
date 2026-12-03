@@ -45,7 +45,15 @@ export async function GET(req: Request) {
       };
     }
     const totalChars = workspaceTotalChars(docs, "default");
-    const totalAllChars = docs.reduce((sum, d) => sum + (d.char_count ?? 0), 0);
+    const uniqueDocsById = new Map<string, typeof docs[number]>();
+    for (const d of docs) {
+      const k = d.id || d.doc_id;
+      if (!uniqueDocsById.has(k)) uniqueDocsById.set(k, d);
+    }
+    const totalAllChars = Array.from(uniqueDocsById.values()).reduce(
+      (sum, d) => sum + (d.char_count ?? 0),
+      0
+    );
 
     const res = NextResponse.json({
       session_id: ctx.sessionId,

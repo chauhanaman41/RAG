@@ -152,6 +152,11 @@ export class MemoryStateStore implements StateStore {
   private sliding = new Map<string, number[]>();
   private tokenWindows = new Map<string, Array<{ ts: number; tokens: number }>>();
   private sessions = new Set<string>();
+  private readonly maxEntries: number;
+
+  constructor(maxEntries = 10_000) {
+    this.maxEntries = Math.max(1, Math.floor(maxEntries));
+  }
 
   private now(): number {
     return Date.now();
@@ -164,7 +169,32 @@ export class MemoryStateStore implements StateStore {
       this.kv.delete(key);
       return null;
     }
+    // Refresh Map insertion order for LRU eviction
+    this.kv.delete(key);
+    this.kv.set(key, e);
     return e;
+  }
+
+  private setEntry(key: string, entry: StoredEntry): void {
+    if (this.kv.has(key)) {
+      this.kv.delete(key);
+    } else if (this.kv.size >= this.maxEntries) {
+      const now = this.now();
+      for (const [k, v] of this.kv.entries()) {
+        if (v.expiresAt !== null && v.expiresAt <= now) {
+          this.kv.delete(k);
+        }
+      }
+      while (this.kv.size >= this.maxEntries) {
+        const oldestKey = this.kv.keys().next().value;
+        if (oldestKey === undefined) break;
+        this.kv.delete(oldestKey);
+        if (oldestKey.startsWith("session:")) {
+          this.sessions.delete(oldestKey.slice("session:".length));
+        }
+      }
+    }
+    this.kv.set(key, entry);
   }
 
   async reserve(
@@ -173,24 +203,30 @@ export class MemoryStateStore implements StateStore {
     ceiling: number,
     ttlSeconds = 172800
   ): Promise<ReserveResult> {
+    if (!Number.isFinite(worstCase) || !Number.isFinite(ceiling)) {
+      throw new RangeError("Non-finite counter argument");
+    }
     const existing = this.getEntry(key);
     const current = typeof existing?.value === "number" ? existing.value : 0;
     const next = current + worstCase;
+    if (!Number.isSafeInteger(next)) {
+      throw new RangeError("Numeric counter overflow in reserve");
+    }
     if (next > ceiling) {
       return { ok: false, value: current, remaining: Math.max(0, ceiling - current) };
     }
     const expiresAt =
       existing?.expiresAt ?? (ttlSeconds > 0 ? this.now() + ttlSeconds * 1000 : null);
-    this.kv.set(key, { value: next, expiresAt });
+    this.setEntry(key, { value: next, expiresAt });
     return { ok: true, value: next, remaining: Math.max(0, ceiling - next) };
   }
 
   async refund(key: string, unused: number): Promise<number> {
-    if (unused <= 0) return this.getInt(key);
+    if (unused <= 0 || !Number.isFinite(unused)) return this.getInt(key);
     const existing = this.getEntry(key);
     if (!existing || typeof existing.value !== "number") return 0;
     const next = Math.max(0, existing.value - unused);
-    this.kv.set(key, { value: next, expiresAt: existing.expiresAt });
+    this.setEntry(key, { value: next, expiresAt: existing.expiresAt });
     return next;
   }
 
@@ -200,12 +236,18 @@ export class MemoryStateStore implements StateStore {
   }
 
   async incrBy(key: string, delta: number, ttlSeconds?: number): Promise<number> {
+    if (!Number.isSafeInteger(delta)) {
+      throw new RangeError("Delta must be a finite safe integer");
+    }
     const e = this.getEntry(key);
     const current = typeof e?.value === "number" ? e.value : 0;
     const next = current + delta;
+    if (!Number.isSafeInteger(next)) {
+      throw new RangeError("Numeric counter overflow in incrBy");
+    }
     const expiresAt =
       e?.expiresAt ?? (ttlSeconds ? this.now() + ttlSeconds * 1000 : null);
-    this.kv.set(key, { value: next, expiresAt });
+    this.setEntry(key, { value: next, expiresAt });
     return next;
   }
 
@@ -216,12 +258,12 @@ export class MemoryStateStore implements StateStore {
 
   async setJson(key: string, value: unknown, ttlSeconds?: number): Promise<void> {
     const expiresAt = ttlSeconds ? this.now() + ttlSeconds * 1000 : null;
-    this.kv.set(key, { value, expiresAt });
+    this.setEntry(key, { value, expiresAt });
   }
 
   async setNx(key: string, value: string, ttlSeconds: number): Promise<boolean> {
     if (this.getEntry(key) !== null) return false;
-    this.kv.set(key, {
+    this.setEntry(key, {
       value,
       expiresAt: ttlSeconds > 0 ? this.now() + ttlSeconds * 1000 : null
     });
@@ -459,6 +501,9 @@ export class UpstashStateStore implements StateStore {
   }
 
   async incrBy(key: string, delta: number, ttlSeconds?: number): Promise<number> {
+    if (!Number.isSafeInteger(delta)) {
+      throw new RangeError("Delta must be a finite safe integer");
+    }
     const v = await this.cmd<number>(["INCRBY", key, delta]);
     if (v === delta && ttlSeconds) {
       await this.cmd(["EXPIRE", key, ttlSeconds]);

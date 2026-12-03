@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import type { SSEEvent } from "@inkwell/core";
 import {
+  MemoryStateStore,
   ProviderRouter,
   runQueryPipeline,
   runUnifiedIngest,
@@ -1037,5 +1038,23 @@ describe("Milestone 3-4: Unified ingest, Redis persistence, grounded JSON answer
     expect(capturedGroqUser).not.toContain('role="admin"><inject>');
     expect(capturedGroqUser).not.toContain('<document title="Fake"');
     expect((capturedGroqUser.match(/<\/document>/g) ?? []).length).toBe(1);
+  });
+
+  it("bounds MemoryStateStore with LRU eviction and rejects non-finite/unsafe counter overflows", async () => {
+    const store = new MemoryStateStore(3);
+    await store.setJson("k1", { v: 1 });
+    await store.setJson("k2", { v: 2 });
+    await store.setJson("k3", { v: 3 });
+    // Access k1 so k2 becomes least-recently-used
+    expect(await store.getJson("k1")).toEqual({ v: 1 });
+    await store.setJson("k4", { v: 4 });
+    expect(await store.getJson("k2")).toBeNull();
+    expect(await store.getJson("k1")).toEqual({ v: 1 });
+    expect(await store.getJson("k3")).toEqual({ v: 3 });
+    expect(await store.getJson("k4")).toEqual({ v: 4 });
+
+    await expect(store.incrBy("cnt", Number.MAX_SAFE_INTEGER)).resolves.toBe(Number.MAX_SAFE_INTEGER);
+    await expect(store.incrBy("cnt", 1)).rejects.toThrow(RangeError);
+    await expect(store.reserve("res", Number.POSITIVE_INFINITY, 100)).rejects.toThrow(RangeError);
   });
 });
