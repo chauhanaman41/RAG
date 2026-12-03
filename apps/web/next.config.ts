@@ -21,7 +21,7 @@ function loadRootEnvFile(filename: string, override = false) {
   }
 }
 
-// Local runs read from D:\RAG\.env.local first, with D:\RAG\.env as fallback
+// Local runs read from repo root .env.local first, with repo root .env as fallback
 if (!process.env.VERCEL) {
   loadRootEnvFile(".env", false);
   loadRootEnvFile(".env.local", true);

@@ -108,8 +108,8 @@ async function main() {
   // 3. Verify README.md generated capacity figures match config/
   const readmePath = path.resolve(process.cwd(), "README.md");
   if (fs.existsSync(readmePath)) {
-    const readme = fs.readFileSync(readmePath, "utf8");
-    const expectedBlock = renderCapacityMarkdown();
+    const readme = fs.readFileSync(readmePath, "utf8").replace(/\r\n/g, "\n");
+    const expectedBlock = renderCapacityMarkdown().replace(/\r\n/g, "\n");
     if (!readme.includes(expectedBlock)) {
       errors.push("README.md capacity table is out of sync with config/. Run npm run gen:readme.");
     }

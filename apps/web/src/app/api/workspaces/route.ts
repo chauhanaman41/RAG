@@ -4,6 +4,7 @@ import { NextResponse } from "next/server";
 import { prepareRequest, type RequestContext, withSessionCookie } from "@/lib/http";
 
 export const runtime = "nodejs";
+export const maxDuration = 60;
 
 async function loadOrInitSession(ctx: RequestContext) {
   const cfg = getConfig().limits;
