@@ -1,13 +1,11 @@
 import { stripControlChars } from "./schemas";
 
-const NOISE_SYMBOL_RE = /[~|!;^@#$%&*+=<>\\/`{}\[\]]/g;
-
 /**
- * Cleans PDF/OCR-extracted text before chunking:
- * 1. Unicode NFKC normalization + strip null bytes & control chars.
+ * Cleans extracted document text before chunking while preserving code blocks,
+ * SQL/Python symbols, and Markdown tables:
+ * 1. Unicode NFKC normalization + strip null bytes & C0/C1 control chars.
  * 2. Rejoins soft-hyphenated line breaks (e.g. "col- lected" -> "collected").
- * 3. Drops OCR gibberish lines (>40% noise symbols over 30+ chars, preserving Markdown tables).
- * 4. Collapses excessive whitespace.
+ * 3. Collapses excess horizontal spaces/tabs per line without dropping lines.
  */
 export function cleanExtractedText(raw: string): string {
   const nfkc = stripControlChars(raw.normalize("NFKC")).replace(/\u0000/g, "");
@@ -17,23 +15,90 @@ export function cleanExtractedText(raw: string): string {
 
   const keptLines = dehyphenated
     .split("\n")
-    .map((line) => line.replace(/[ \t]{2,}/g, " ").trimEnd())
-    .filter((line) => {
-      const trimmed = line.trim();
-      if (!trimmed) return true;
-      // Preserve valid Markdown pipe tables
-      if (/^\|.+\|$/.test(trimmed)) return true;
-      if (trimmed.length >= 30) {
-        const noiseCount = (trimmed.match(NOISE_SYMBOL_RE) ?? []).length;
-        if (noiseCount / trimmed.length > 0.4) return false;
-      }
-      return true;
-    });
+    .map((line) => line.replace(/[ \t]{2,}/g, " ").trimEnd());
 
   return keptLines
     .join("\n")
     .replace(/\n{3,}/g, "\n\n")
     .trim();
+}
+
+/**
+ * Splits plain text / DOCX / MD / pasted notes into numbered virtual sections
+ * (~targetChars each, respecting paragraph boundaries) so non-PDF uploads support
+ * granular citations (`section N`) without giant single-blob payloads.
+ */
+export function splitTextIntoVirtualSections(
+  rawText: string,
+  targetChars = 2500
+): Record<string, string> {
+  const text = rawText.trim();
+  if (!text) return {};
+
+  const cap = Math.max(400, targetChars);
+  const rawParagraphs = text
+    .split(/\n{2,}/)
+    .map((p) => p.trim())
+    .filter(Boolean);
+
+  // Break any oversized single paragraph on newline or whitespace near cap
+  const units: string[] = [];
+  for (const para of rawParagraphs) {
+    if (para.length <= cap) {
+      units.push(para);
+      continue;
+    }
+    const lines = para.split("\n").map((l) => l.trimEnd()).filter(Boolean);
+    if (lines.length > 1 && lines.every((l) => l.length <= cap)) {
+      let buf = "";
+      for (const line of lines) {
+        if (buf && buf.length + 1 + line.length > cap) {
+          units.push(buf);
+          buf = line;
+        } else {
+          buf = buf ? `${buf}\n${line}` : line;
+        }
+      }
+      if (buf) units.push(buf);
+      continue;
+    }
+    let pos = 0;
+    while (pos < para.length) {
+      let end = Math.min(para.length, pos + cap);
+      if (end < para.length) {
+        const minCut = pos + Math.floor(cap * 0.5);
+        const spaceAt = para.lastIndexOf(" ", end);
+        if (spaceAt >= minCut) end = spaceAt;
+      }
+      const slice = para.slice(pos, end).trim();
+      if (slice) units.push(slice);
+      pos = end;
+      while (pos < para.length && para[pos] === " ") pos++;
+    }
+  }
+
+  const sections: Record<string, string> = {};
+  let secIdx = 1;
+  let current = "";
+  for (const unit of units) {
+    if (current && current.length + 2 + unit.length > cap) {
+      sections[String(secIdx++)] = current;
+      current = unit;
+    } else {
+      current = current ? `${current}\n\n${unit}` : unit;
+    }
+  }
+  if (current) {
+    sections[String(secIdx)] = current;
+  }
+  return sections;
+}
+
+export function stripFileExtension(fileName: string): string {
+  const trimmed = fileName.trim();
+  if (!trimmed) return "Untitled";
+  const withoutExt = trimmed.replace(/(?!^)\.[^/.\\]+$/, "");
+  return withoutExt || trimmed;
 }
 
 export function normalizeText(text: string): string {
@@ -217,4 +282,22 @@ export function extractNumbers(text: string): number[] {
     if (suffix === "%") nums.push(base / 100);
   }
   return nums;
+}
+
+/**
+ * Finds the best matching character span in text for a user query.
+ */
+export function findBestSpan(text: string, query: string): { start: number; end: number } {
+  if (!text) return { start: 0, end: 0 };
+  const lower = text.toLowerCase();
+  const terms = tokenizeWords(query);
+  for (const term of terms) {
+    const idx = lower.indexOf(term);
+    if (idx >= 0) {
+      const start = Math.max(0, idx - 30);
+      const end = Math.min(text.length, idx + term.length + 90);
+      return { start, end };
+    }
+  }
+  return { start: 0, end: Math.min(text.length, 160) };
 }

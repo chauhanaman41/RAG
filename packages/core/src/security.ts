@@ -6,14 +6,18 @@ export function getSessionCookieName(): string {
   return COOKIE_NAME;
 }
 
-async function hmacSign(payload: string, secret: string): Promise<string> {
-  const key = await globalThis.crypto.subtle.importKey(
+async function importHmacKey(secret: string): Promise<CryptoKey> {
+  return globalThis.crypto.subtle.importKey(
     "raw",
     new TextEncoder().encode(secret),
     { name: "HMAC", hash: "SHA-256" },
     false,
-    ["sign"]
+    ["sign", "verify"]
   );
+}
+
+async function hmacSign(payload: string, secret: string): Promise<string> {
+  const key = await importHmacKey(secret);
   const sig = await globalThis.crypto.subtle.sign(
     "HMAC",
     key,
@@ -36,7 +40,7 @@ export async function verifySignedSessionToken(
   token: string | undefined | null,
   secret: string
 ): Promise<string | null> {
-  if (!token) return null;
+  if (!token || !secret) return null;
   const dotIdx = token.lastIndexOf(".");
   if (dotIdx <= 0) return null;
   const sessionId = token.slice(0, dotIdx);
@@ -44,13 +48,18 @@ export async function verifySignedSessionToken(
   if (!/^[a-zA-Z0-9_-]{8,64}$/.test(sessionId) || !/^[a-f0-9]{64}$/.test(providedSig)) {
     return null;
   }
-  const expectedSig = await hmacSign(sessionId, secret);
-  if (expectedSig.length !== providedSig.length) return null;
-  let diff = 0;
-  for (let i = 0; i < expectedSig.length; i++) {
-    diff |= expectedSig.charCodeAt(i) ^ providedSig.charCodeAt(i);
+  const sigBytes = new Uint8Array(32);
+  for (let i = 0; i < 32; i++) {
+    sigBytes[i] = Number.parseInt(providedSig.slice(i * 2, i * 2 + 2), 16);
   }
-  return diff === 0 ? sessionId : null;
+  const key = await importHmacKey(secret);
+  const valid = await globalThis.crypto.subtle.verify(
+    "HMAC",
+    key,
+    sigBytes,
+    new TextEncoder().encode(sessionId)
+  );
+  return valid ? sessionId : null;
 }
 
 export function generateSessionId(): string {
@@ -69,29 +78,6 @@ export function extractClientIp(headers: Headers): string {
   const realIp = headers.get("x-real-ip")?.trim();
   if (realIp) return realIp;
   return "127.0.0.1";
-}
-
-export function resolveIpCeilings(ip: string): {
-  queryNeuronsDay: number;
-  ingestNeuronsDay: number;
-  natLabel: string | null;
-} {
-  const cfg = getConfig().limits;
-  const allow = cfg.nat_allowlist[ip];
-  if (!allow) {
-    return {
-      queryNeuronsDay: cfg.per_ip.query_neurons_day,
-      ingestNeuronsDay: cfg.per_ip.ingest_neurons_day,
-      natLabel: null
-    };
-  }
-  const maxQuery = Math.floor(cfg.cloudflare_pools.query * cfg.nat_max_pool_share);
-  const maxIngest = Math.floor(cfg.cloudflare_pools.ingest * cfg.nat_max_pool_share);
-  return {
-    queryNeuronsDay: Math.min(maxQuery, cfg.per_ip.query_neurons_day * allow.expected_users),
-    ingestNeuronsDay: Math.min(maxIngest, cfg.per_ip.ingest_neurons_day * allow.expected_users),
-    natLabel: allow.label
-  };
 }
 
 export function isValidCsrfOrigin(

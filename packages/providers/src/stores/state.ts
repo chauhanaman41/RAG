@@ -1,5 +1,126 @@
 import { getConfig } from "@inkwell/core";
-import type { SessionMeta, StateStore, ReserveResult } from "../types";
+import type { ReserveResult, SessionMeta, StateStore, StoredDocumentContent } from "../types";
+
+const REDIS_DOC_CMD_MAX_BYTES = 750_000;
+const UTF8_ENCODER = new TextEncoder();
+
+interface StoredDocumentManifest {
+  id: string;
+  title: string;
+  doc_hash: string;
+  page_count: number | null;
+  char_count: number;
+  created_at: string;
+  parts: number;
+}
+
+interface StoredDocumentPart {
+  entries: Array<[string, string]>;
+}
+
+function utf8ByteLength(text: string): number {
+  return UTF8_ENCODER.encode(text).length;
+}
+
+function setCommandByteLength(key: string, payload: unknown, ttlSeconds: number): number {
+  return utf8ByteLength(JSON.stringify(["SET", key, JSON.stringify(payload), "EX", ttlSeconds]));
+}
+
+function safeSliceBoundary(text: string, maxChars: number): number {
+  let end = Math.min(text.length, Math.max(1, maxChars));
+  if (end < text.length) {
+    const code = text.charCodeAt(end - 1);
+    if (code >= 0xd800 && code <= 0xdbff) {
+      end = Math.max(1, end - 1);
+    }
+  }
+  return end;
+}
+
+function buildDocumentStorageEntries(
+  baseKey: string,
+  doc: StoredDocumentContent,
+  ttlSeconds: number,
+  maxCmdBytes = REDIS_DOC_CMD_MAX_BYTES
+): Array<{ key: string; value: unknown }> {
+  if (setCommandByteLength(baseKey, doc, ttlSeconds) <= maxCmdBytes) {
+    return [{ key: baseKey, value: doc }];
+  }
+
+  const pageEntries = Object.entries(doc.pages).sort((a, b) => Number(a[0]) - Number(b[0]));
+  const parts: StoredDocumentPart[] = [];
+  let currentEntries: Array<[string, string]> = [];
+
+  const flushCurrent = () => {
+    if (currentEntries.length > 0) {
+      parts.push({ entries: currentEntries });
+      currentEntries = [];
+    }
+  };
+
+  for (const [pageKey, pageText] of pageEntries) {
+    let remaining = pageText;
+    while (remaining.length > 0) {
+      const partKey = `${baseKey}:part:${parts.length}`;
+      const candidateEntries: Array<[string, string]> = [...currentEntries, [pageKey, remaining]];
+      if (setCommandByteLength(partKey, { entries: candidateEntries }, ttlSeconds) <= maxCmdBytes) {
+        currentEntries = candidateEntries;
+        remaining = "";
+        break;
+      }
+
+      if (currentEntries.length > 0) {
+        flushCurrent();
+        continue;
+      }
+
+      // Single page exceeds empty-part byte budget: binary-search largest safe UTF-16 slice
+      let lo = 1;
+      let hi = remaining.length;
+      let best = 1;
+      while (lo <= hi) {
+        const mid = safeSliceBoundary(remaining, Math.floor((lo + hi) / 2));
+        const slice = remaining.slice(0, mid);
+        if (setCommandByteLength(partKey, { entries: [[pageKey, slice]] }, ttlSeconds) <= maxCmdBytes) {
+          best = mid;
+          lo = mid + 1;
+        } else {
+          hi = mid - 1;
+        }
+      }
+      best = safeSliceBoundary(remaining, best);
+      parts.push({ entries: [[pageKey, remaining.slice(0, best)]] });
+      remaining = remaining.slice(best);
+    }
+  }
+  flushCurrent();
+
+  const manifest: StoredDocumentManifest = {
+    id: doc.id,
+    title: doc.title,
+    doc_hash: doc.doc_hash,
+    page_count: doc.page_count,
+    char_count: doc.char_count,
+    created_at: doc.created_at,
+    parts: parts.length
+  };
+
+  const out: Array<{ key: string; value: unknown }> = [];
+  for (let i = 0; i < parts.length; i++) {
+    out.push({ key: `${baseKey}:part:${i}`, value: parts[i]! });
+  }
+  out.push({ key: baseKey, value: manifest });
+  return out;
+}
+
+function isManifest(val: unknown): val is StoredDocumentManifest {
+  return (
+    Boolean(val) &&
+    typeof val === "object" &&
+    typeof (val as StoredDocumentManifest).parts === "number" &&
+    !("pages" in (val as Record<string, unknown>))
+  );
+}
 
 interface StoredEntry {
   value: unknown;
@@ -16,8 +137,6 @@ function defaultSessionMeta(sessionId: string): SessionMeta {
       {
         id: "default",
         name: "Default Notebook",
-        mode: "ask",
-        instructions: "",
         doc_ids: [],
         created_at: now,
         updated_at: now
@@ -33,6 +152,11 @@ export class MemoryStateStore implements StateStore {
   private sliding = new Map<string, number[]>();
   private tokenWindows = new Map<string, Array<{ ts: number; tokens: number }>>();
   private sessions = new Set<string>();
+  private readonly maxEntries: number;
+
+  constructor(maxEntries = 10_000) {
+    this.maxEntries = Math.max(1, Math.floor(maxEntries));
+  }
 
   private now(): number {
     return Date.now();
@@ -45,33 +169,64 @@ export class MemoryStateStore implements StateStore {
       this.kv.delete(key);
       return null;
     }
+    // Refresh Map insertion order for LRU eviction
+    this.kv.delete(key);
+    this.kv.set(key, e);
     return e;
+  }
+
+  private setEntry(key: string, entry: StoredEntry): void {
+    if (this.kv.has(key)) {
+      this.kv.delete(key);
+    } else if (this.kv.size >= this.maxEntries) {
+      const now = this.now();
+      for (const [k, v] of this.kv.entries()) {
+        if (v.expiresAt !== null && v.expiresAt <= now) {
+          this.kv.delete(k);
+        }
+      }
+      while (this.kv.size >= this.maxEntries) {
+        const oldestKey = this.kv.keys().next().value;
+        if (oldestKey === undefined) break;
+        this.kv.delete(oldestKey);
+        if (oldestKey.startsWith("session:")) {
+          this.sessions.delete(oldestKey.slice("session:".length));
+        }
+      }
+    }
+    this.kv.set(key, entry);
   }
 
   async reserve(
     key: string,
     worstCase: number,
     ceiling: number,
-    ttlSeconds = getConfig().limits.cloudflare_pools.key_ttl_seconds
+    ttlSeconds = 172800
   ): Promise<ReserveResult> {
+    if (!Number.isFinite(worstCase) || !Number.isFinite(ceiling)) {
+      throw new RangeError("Non-finite counter argument");
+    }
     const existing = this.getEntry(key);
     const current = typeof existing?.value === "number" ? existing.value : 0;
     const next = current + worstCase;
+    if (!Number.isSafeInteger(next)) {
+      throw new RangeError("Numeric counter overflow in reserve");
+    }
     if (next > ceiling) {
       return { ok: false, value: current, remaining: Math.max(0, ceiling - current) };
     }
     const expiresAt =
       existing?.expiresAt ?? (ttlSeconds > 0 ? this.now() + ttlSeconds * 1000 : null);
-    this.kv.set(key, { value: next, expiresAt });
+    this.setEntry(key, { value: next, expiresAt });
     return { ok: true, value: next, remaining: Math.max(0, ceiling - next) };
   }
 
   async refund(key: string, unused: number): Promise<number> {
-    if (unused <= 0) return this.getInt(key);
+    if (unused <= 0 || !Number.isFinite(unused)) return this.getInt(key);
     const existing = this.getEntry(key);
     if (!existing || typeof existing.value !== "number") return 0;
     const next = Math.max(0, existing.value - unused);
-    this.kv.set(key, { value: next, expiresAt: existing.expiresAt });
+    this.setEntry(key, { value: next, expiresAt: existing.expiresAt });
     return next;
   }
 
@@ -81,12 +236,18 @@ export class MemoryStateStore implements StateStore {
   }
 
   async incrBy(key: string, delta: number, ttlSeconds?: number): Promise<number> {
+    if (!Number.isSafeInteger(delta)) {
+      throw new RangeError("Delta must be a finite safe integer");
+    }
     const e = this.getEntry(key);
     const current = typeof e?.value === "number" ? e.value : 0;
     const next = current + delta;
+    if (!Number.isSafeInteger(next)) {
+      throw new RangeError("Numeric counter overflow in incrBy");
+    }
     const expiresAt =
       e?.expiresAt ?? (ttlSeconds ? this.now() + ttlSeconds * 1000 : null);
-    this.kv.set(key, { value: next, expiresAt });
+    this.setEntry(key, { value: next, expiresAt });
     return next;
   }
 
@@ -97,12 +258,12 @@ export class MemoryStateStore implements StateStore {
 
   async setJson(key: string, value: unknown, ttlSeconds?: number): Promise<void> {
     const expiresAt = ttlSeconds ? this.now() + ttlSeconds * 1000 : null;
-    this.kv.set(key, { value, expiresAt });
+    this.setEntry(key, { value, expiresAt });
   }
 
   async setNx(key: string, value: string, ttlSeconds: number): Promise<boolean> {
     if (this.getEntry(key) !== null) return false;
-    this.kv.set(key, {
+    this.setEntry(key, {
       value,
       expiresAt: ttlSeconds > 0 ? this.now() + ttlSeconds * 1000 : null
     });
@@ -128,14 +289,20 @@ export class MemoryStateStore implements StateStore {
     key: string,
     limit: number,
     windowSeconds: number
-  ): Promise<{ allowed: boolean; count: number }> {
-    const cutoff = this.now() - windowSeconds * 1000;
+  ): Promise<{ allowed: boolean; count: number; retryAfterSeconds?: number }> {
+    const now = this.now();
+    const cutoff = now - windowSeconds * 1000;
     const list = (this.sliding.get(key) ?? []).filter((t) => t > cutoff);
     if (list.length >= limit) {
       this.sliding.set(key, list);
-      return { allowed: false, count: list.length };
+      const oldest = list[0];
+      const retryAfterSeconds =
+        oldest !== undefined
+          ? Math.max(1, Math.ceil((oldest + windowSeconds * 1000 - now) / 1000))
+          : windowSeconds;
+      return { allowed: false, count: list.length, retryAfterSeconds };
     }
-    list.push(this.now());
+    list.push(now);
     this.sliding.set(key, list);
     return { allowed: true, count: list.length };
   }
@@ -172,6 +339,12 @@ export class MemoryStateStore implements StateStore {
     const meta = (await this.getSessionMeta(sessionId)) ?? defaultSessionMeta(sessionId);
     meta.last_active_at = new Date().toISOString();
     await this.setJson(`session:${sessionId}`, meta, ttlDays * 86400);
+    for (const d of meta.documents) {
+      const existingDoc = await this.getDocumentContent(sessionId, d.id || d.doc_id);
+      if (existingDoc) {
+        await this.saveDocumentContent(sessionId, existingDoc, ttlDays);
+      }
+    }
     this.sessions.add(sessionId);
     return true;
   }
@@ -190,7 +363,57 @@ export class MemoryStateStore implements StateStore {
     this.sessions.delete(sessionId);
     await this.del(`session:${sessionId}`);
     await this.del(`touch:${sessionId}`);
+    await this.delByPrefix(`doc:${sessionId}:`);
     await this.delByPrefix(`cache:${sessionId}:`);
+  }
+
+  async saveDocumentContent(
+    sessionId: string,
+    doc: StoredDocumentContent,
+    ttlDays = getConfig().limits.session_advisory.ttl_days
+  ): Promise<void> {
+    const ttlSeconds = ttlDays * 86400;
+    const baseKey = `doc:${sessionId}:${doc.id}`;
+    await this.deleteDocumentContent(sessionId, doc.id);
+    for (const entry of buildDocumentStorageEntries(baseKey, doc, ttlSeconds)) {
+      await this.setJson(entry.key, entry.value, ttlSeconds);
+    }
+  }
+
+  async getDocumentContent(sessionId: string, docId: string): Promise<StoredDocumentContent | null> {
+    const baseKey = `doc:${sessionId}:${docId}`;
+    const raw = await this.getJson<StoredDocumentContent | StoredDocumentManifest>(baseKey);
+    if (!raw) return null;
+    if (!isManifest(raw)) return raw;
+
+    const pages: Record<string, string> = {};
+    for (let i = 0; i < raw.parts; i++) {
+      const part = await this.getJson<StoredDocumentPart>(`${baseKey}:part:${i}`);
+      if (!part) return null;
+      for (const [pageKey, chunk] of part.entries) {
+        pages[pageKey] = (pages[pageKey] ?? "") + chunk;
+      }
+    }
+    return {
+      id: raw.id,
+      title: raw.title,
+      doc_hash: raw.doc_hash,
+      page_count: raw.page_count,
+      char_count: raw.char_count,
+      pages,
+      created_at: raw.created_at
+    };
+  }
+
+  async deleteDocumentContent(sessionId: string, docId: string): Promise<void> {
+    const baseKey = `doc:${sessionId}:${docId}`;
+    const raw = await this.getJson<StoredDocumentContent | StoredDocumentManifest>(baseKey);
+    await this.del(baseKey);
+    if (isManifest(raw)) {
+      for (let i = 0; i < raw.parts; i++) {
+        await this.del(`${baseKey}:part:${i}`);
+      }
+    }
   }
 
   async listSessionIds(): Promise<string[]> {
@@ -248,7 +471,7 @@ export class UpstashStateStore implements StateStore {
     key: string,
     worstCase: number,
     ceiling: number,
-    ttlSeconds = getConfig().limits.cloudflare_pools.key_ttl_seconds
+    ttlSeconds = 172800
   ): Promise<ReserveResult> {
     const [okFlag, val] = await this.cmd<[number, number]>([
       "EVAL",
@@ -278,6 +501,9 @@ export class UpstashStateStore implements StateStore {
   }
 
   async incrBy(key: string, delta: number, ttlSeconds?: number): Promise<number> {
+    if (!Number.isSafeInteger(delta)) {
+      throw new RangeError("Delta must be a finite safe integer");
+    }
     const v = await this.cmd<number>(["INCRBY", key, delta]);
     if (v === delta && ttlSeconds) {
       await this.cmd(["EXPIRE", key, ttlSeconds]);
@@ -337,12 +563,19 @@ export class UpstashStateStore implements StateStore {
     key: string,
     limit: number,
     windowSeconds: number
-  ): Promise<{ allowed: boolean; count: number }> {
+  ): Promise<{ allowed: boolean; count: number; retryAfterSeconds?: number }> {
     const now = Date.now();
     const cutoff = now - windowSeconds * 1000;
     await this.cmd(["ZREMRANGEBYSCORE", key, "-inf", cutoff]);
     const count = await this.cmd<number>(["ZCARD", key]);
-    if (count >= limit) return { allowed: false, count };
+    if (count >= limit) {
+      const oldest = await this.cmd<string[]>(["ZRANGE", key, 0, 0, "WITHSCORES"]);
+      const oldestMs = oldest.length >= 2 ? Number(oldest[1]) : NaN;
+      const retryAfterSeconds = Number.isFinite(oldestMs)
+        ? Math.max(1, Math.ceil((oldestMs + windowSeconds * 1000 - now) / 1000))
+        : windowSeconds;
+      return { allowed: false, count, retryAfterSeconds };
+    }
     await this.cmd(["ZADD", key, now, `${now}-${Math.random().toString(36).slice(2, 8)}`]);
     await this.cmd(["EXPIRE", key, windowSeconds + 10]);
     return { allowed: true, count: count + 1 };
@@ -382,6 +615,17 @@ export class UpstashStateStore implements StateStore {
     const meta = (await this.getSessionMeta(sessionId)) ?? defaultSessionMeta(sessionId);
     meta.last_active_at = new Date().toISOString();
     await this.saveSessionMeta(meta);
+    const ttlSeconds = ttlDays * 86400;
+    for (const d of meta.documents) {
+      const baseKey = `doc:${sessionId}:${d.id || d.doc_id}`;
+      await this.cmd(["EXPIRE", baseKey, ttlSeconds]).catch(() => null);
+      const manifest = await this.getJson<StoredDocumentContent | StoredDocumentManifest>(baseKey);
+      if (isManifest(manifest)) {
+        for (let i = 0; i < manifest.parts; i++) {
+          await this.cmd(["EXPIRE", `${baseKey}:part:${i}`, ttlSeconds]).catch(() => null);
+        }
+      }
+    }
     return true;
   }
 
@@ -399,7 +643,58 @@ export class UpstashStateStore implements StateStore {
     await this.del(`session:${sessionId}`);
     await this.del(`touch:${sessionId}`);
     await this.cmd(["SREM", "sessions:index", sessionId]);
+    await this.delByPrefix(`doc:${sessionId}:`);
     await this.delByPrefix(`cache:${sessionId}:`);
+  }
+
+  async saveDocumentContent(
+    sessionId: string,
+    doc: StoredDocumentContent,
+    ttlDays = getConfig().limits.session_advisory.ttl_days
+  ): Promise<void> {
+    const ttlSeconds = ttlDays * 86400;
+    const baseKey = `doc:${sessionId}:${doc.id}`;
+    await this.deleteDocumentContent(sessionId, doc.id);
+    for (const entry of buildDocumentStorageEntries(baseKey, doc, ttlSeconds)) {
+      await this.setJson(entry.key, entry.value, ttlSeconds);
+    }
+  }
+
+  async getDocumentContent(sessionId: string, docId: string): Promise<StoredDocumentContent | null> {
+    const baseKey = `doc:${sessionId}:${docId}`;
+    const raw = await this.getJson<StoredDocumentContent | StoredDocumentManifest>(baseKey);
+    if (!raw) return null;
+    if (!isManifest(raw)) return raw;
+
+    const pages: Record<string, string> = {};
+    for (let i = 0; i < raw.parts; i++) {
+      const part = await this.getJson<StoredDocumentPart>(`${baseKey}:part:${i}`);
+      if (!part) return null;
+      for (const [pageKey, chunk] of part.entries) {
+        pages[pageKey] = (pages[pageKey] ?? "") + chunk;
+      }
+    }
+    return {
+      id: raw.id,
+      title: raw.title,
+      doc_hash: raw.doc_hash,
+      page_count: raw.page_count,
+      char_count: raw.char_count,
+      pages,
+      created_at: raw.created_at
+    };
+  }
+
+  async deleteDocumentContent(sessionId: string, docId: string): Promise<void> {
+    const baseKey = `doc:${sessionId}:${docId}`;
+    const raw = await this.getJson<StoredDocumentContent | StoredDocumentManifest>(baseKey);
+    const keys = [baseKey];
+    if (isManifest(raw)) {
+      for (let i = 0; i < raw.parts; i++) {
+        keys.push(`${baseKey}:part:${i}`);
+      }
+    }
+    await this.cmd(["DEL", ...keys]);
   }
 
   async listSessionIds(): Promise<string[]> {

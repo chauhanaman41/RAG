@@ -43,6 +43,7 @@ function scanForLeakedSecrets(): string[] {
   const roots = [
     ".env.example",
     "README.md",
+    "SUBMISSION.md",
     "config",
     "packages",
     "apps/web/src",
@@ -72,6 +73,21 @@ function scanForLeakedSecrets(): string[] {
   return hits;
 }
 
+function validateProvidersScope(errors: string[], cfg = getConfig().providers): void {
+  const ids = new Set(cfg.providers.map((p) => p.id));
+  const expected = ["gemini", "groq", "upstash", "vercel"];
+  for (const reqId of expected) {
+    if (!ids.has(reqId)) {
+      errors.push(`Provider register missing required v1 provider "${reqId}".`);
+    }
+  }
+  for (const removed of ["qdrant", "cloudflare", "jina", "cohere"]) {
+    if (ids.has(removed)) {
+      errors.push(`Provider register still lists removed provider "${removed}".`);
+    }
+  }
+}
+
 async function main() {
   const cfg = getConfig();
   const errors: string[] = [];
@@ -79,9 +95,10 @@ async function main() {
   // 0. Ensure zero secrets leaked into tracked files, configs, or client bundles
   errors.push(...scanForLeakedSecrets());
 
-  // 1. Validate provider register schema & 90-day freshness on no-training claims
+  // 1. Validate provider register schema, scope (Gemini/Groq/Upstash/Vercel only) & 90-day freshness
   const regCheck = validateProviderRegister(cfg.providers);
   errors.push(...regCheck.errors);
+  validateProvidersScope(errors, cfg.providers);
 
   // 2. Audit generated privacy notices against register
   const notices = buildPrivacyNotices(cfg.providers);
@@ -91,8 +108,8 @@ async function main() {
   // 3. Verify README.md generated capacity figures match config/
   const readmePath = path.resolve(process.cwd(), "README.md");
   if (fs.existsSync(readmePath)) {
-    const readme = fs.readFileSync(readmePath, "utf8");
-    const expectedBlock = renderCapacityMarkdown();
+    const readme = fs.readFileSync(readmePath, "utf8").replace(/\r\n/g, "\n");
+    const expectedBlock = renderCapacityMarkdown().replace(/\r\n/g, "\n");
     if (!readme.includes(expectedBlock)) {
       errors.push("README.md capacity table is out of sync with config/. Run npm run gen:readme.");
     }
@@ -109,7 +126,7 @@ async function main() {
     console.error("CI check failed:\n" + errors.map((e) => ` - ${e}`).join("\n"));
     process.exit(1);
   }
-  console.log("CI check passed: provider register, privacy notices, and config capacity figures verified.");
+  console.log("CI check passed: provider register (Gemini/Groq/Upstash/Vercel), privacy notices, and capacity config verified.");
 }
 
 void main();

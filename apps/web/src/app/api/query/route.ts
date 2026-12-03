@@ -34,15 +34,17 @@ export async function POST(req: Request) {
     }
 
     return sseResponse(
-      () =>
+      (signal) =>
         runQueryPipeline({
           router: ctx.router,
           sessionId: ctx.sessionId,
           ip: ctx.ip,
           countryCode: ctx.countryCode,
-          request: parsed.data
+          request: parsed.data,
+          signal
         }),
-      ctx
+      ctx,
+      req.signal
     );
   } catch (err) {
     return NextResponse.json(

@@ -6,11 +6,8 @@ import type { StageTiming } from "@/lib/sse-reducer";
 
 const STAGE_LABELS: Record<string, string> = {
   guard: "Checking access",
-  plan: "Planning",
-  retrieve: "Searching sources",
-  rerank: "Reranking",
-  generate: "Writing answer",
-  verify: "Verifying citations"
+  retrieve: "Loading workspace docs",
+  generate: "Generating grounded answer"
 };
 
 export function StageDoodles({
@@ -45,7 +42,7 @@ export function StageDoodles({
         >
           <Check size={14} aria-hidden="true" style={{ color: "var(--ok)" }} />
           <span>
-            Completed in {(totalMs / 1000).toFixed(2)}s · {sourceCount} source{sourceCount === 1 ? "" : "s"}
+            Completed in {(totalMs / 1000).toFixed(2)}s · {sourceCount} citation{sourceCount === 1 ? "" : "s"}
           </span>
           {expanded ? <ChevronDown size={14} aria-hidden="true" /> : <ChevronRight size={14} aria-hidden="true" />}
         </button>
@@ -70,7 +67,7 @@ export function StageDoodles({
       className="stepper-line"
       role="status"
       aria-live="polite"
-      aria-label="Live retrieval and generation stages"
+      aria-label="Live answer generation stages"
       style={{ marginTop: 10 }}
     >
       <Loader2 size={14} className="doodle-anim" aria-hidden="true" style={{ color: "var(--accent)" }} />

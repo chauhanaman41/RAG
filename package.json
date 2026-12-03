@@ -18,7 +18,7 @@
     "ci:check": "tsx scripts/ci-check.ts",
     "gen:readme": "tsx scripts/gen-readme-stats.ts",
     "probe:providers": "tsx scripts/probe-providers.ts",
-    "bootstrap:qdrant": "tsx scripts/bootstrap-qdrant.ts",
+    "acceptance": "tsx scripts/acceptance.ts",
     "eval:golden": "tsx eval/run_eval.ts"
   },
   "devDependencies": {

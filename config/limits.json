@@ -1,64 +1,22 @@
 {
-  "version": "1.0.0",
-  "cloudflare_pools": {
-    "daily_total": 10000,
-    "ingest": 2000,
-    "query": 3000,
-    "fallback_llm": 4000,
-    "buffer": 1000,
-    "key_ttl_seconds": 172800
-  },
+  "version": "2.0.0",
   "per_ip": {
-    "query_neurons_day": 150,
-    "ingest_neurons_day": 600,
     "queries_per_min": 10,
-    "docs_per_hr": 10,
-    "summary_sections_day": 200,
-    "deep_index_chunks_day": 600
+    "docs_per_hr": 10
   },
-  "nat_allowlist": {},
-  "nat_max_pool_share": 0.2,
   "session_advisory": {
     "max_files": 20,
     "max_file_bytes": 15728640,
-    "max_chunks": 1000,
+    "max_workspace_chars": 300000,
     "max_workspaces": 3,
     "ttl_days": 7,
-    "touch_debounce_seconds": 3600,
-    "summary_sections_day": 40,
-    "deep_index_chunks_day": 150
+    "touch_debounce_seconds": 3600
   },
   "payload_bounds": {
-    "batch_max_chunks": 32,
-    "batch_max_bytes": 204800,
-    "max_chunk_tokens": 600,
     "max_question_chars": 1000,
-    "max_instructions_chars": 500,
-    "max_context_tokens": 3500,
-    "max_pin_tokens": 2000,
-    "max_answer_words": 250,
-    "chat_history_turns": 4,
+    "max_context_chars_gemini": 300000,
+    "max_context_chars_groq": 18000,
     "cache_ttl_seconds": 86400
-  },
-  "chunking": {
-    "target_tokens": 400,
-    "max_tokens": 600,
-    "min_tokens": 80,
-    "overlap_tokens": 60,
-    "top_keywords": 8,
-    "max_entities": 12,
-    "sparse_buckets": 1048576
-  },
-  "retrieval": {
-    "dense_top_k": 40,
-    "sparse_top_k": 40,
-    "rrf_k": 60,
-    "rrf_keep": 30,
-    "entity_boost": 0.1,
-    "mmr_lambda": 0.7,
-    "mmr_keep": 20,
-    "rerank_keep": 6,
-    "neighbor_expand_top_k": 2
   },
   "groq": {
     "rpm": 30,
@@ -66,15 +24,6 @@
     "tpm": 8000,
     "tpd": 200000,
     "reasoning_effort": "low"
-  },
-  "jina": {
-    "lifetime_token_grant": 10000000,
-    "rpm": 100,
-    "tpm": 100000
-  },
-  "cohere": {
-    "rpm": 10,
-    "calls_per_month": 1000
   },
   "cron": {
     "staleness_hours": 36
@@ -84,43 +33,5 @@
     "DE", "GR", "HU", "IS", "IE", "IT", "LV", "LI", "LT", "LU",
     "MT", "NL", "NO", "PL", "PT", "RO", "SK", "SI", "ES", "SE",
     "GB", "CH"
-  ],
-  "presets": {
-    "fast": {
-      "label": "Fast",
-      "max_llm_calls": 1,
-      "uses_planner": false,
-      "uses_summaries": false,
-      "standard_only": false
-    },
-    "balanced": {
-      "label": "Balanced",
-      "max_llm_calls": 2,
-      "uses_planner": true,
-      "uses_summaries": false,
-      "standard_only": false
-    },
-    "thorough": {
-      "label": "Thorough",
-      "max_llm_calls": 3,
-      "uses_planner": true,
-      "uses_summaries": false,
-      "standard_only": true
-    },
-    "overview": {
-      "label": "Overview",
-      "max_llm_calls": 2,
-      "uses_planner": true,
-      "uses_summaries": true,
-      "standard_only": true
-    },
-    "graph": {
-      "label": "Graph",
-      "max_llm_calls": 2,
-      "uses_planner": true,
-      "uses_summaries": false,
-      "standard_only": true,
-      "requires_deep_index": true
-    }
-  }
+  ]
 }

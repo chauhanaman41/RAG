@@ -1,4 +1,4 @@
-import { createHash, timingSafeEqual } from "node:crypto";
+import { randomBytes, timingSafeEqual } from "node:crypto";
 import {
   createSignedSessionToken,
   extractClientIp,
@@ -11,8 +11,25 @@ import {
   sanitizeErrorMessage,
   verifySignedSessionToken
 } from "@inkwell/core";
-import { getSharedRouter, type ProviderRouter } from "@inkwell/providers";
+import { getSharedRouter, MemoryStateStore, type ProviderRouter } from "@inkwell/providers";
 import { NextResponse } from "next/server";
+
+declare global {
+  var __inkwellDevSessionSecret: string | undefined;
+}
+
+export function isVercelRuntime(): boolean {
+  return process.env.VERCEL === "1" || process.env.VERCEL === "true";
+}
+
+export function hasValidSessionSecret(): boolean {
+  const s = process.env.SESSION_SECRET?.trim();
+  return Boolean(s && s.length >= 32);
+}
+
+export function hasConfiguredStorage(router: ProviderRouter = getSharedRouter()): boolean {
+  return !(router.state instanceof MemoryStateStore);
+}
 
 export function sanitizePublicError(err: unknown, fallback = "Request failed"): string {
   const scrubbed = sanitizeErrorMessage(err, fallback);
@@ -37,17 +54,16 @@ function parseCookieValue(cookieHeader: string | null, name: string): string | n
   return null;
 }
 
-function getSessionSecret(): string {
+function getSessionSecret(): string | null {
   const s = process.env.SESSION_SECRET?.trim();
-  if (s && s.length >= 16) return s;
-  // Derive a deterministic server secret if SESSION_SECRET wasn't explicitly set in Vercel
-  const seed =
-    process.env.CRON_SECRET ||
-    process.env.QDRANT_API_KEY ||
-    process.env.CF_AI_TOKEN ||
-    process.env.VERCEL_URL ||
-    "inkwell-dev-session-secret-fallback-32ch";
-  return createHash("sha256").update(`inkwell-session:${seed}`).digest("hex");
+  if (s && s.length >= 32) return s;
+  if (isVercelRuntime()) {
+    return null;
+  }
+  if (!globalThis.__inkwellDevSessionSecret) {
+    globalThis.__inkwellDevSessionSecret = randomBytes(32).toString("hex");
+  }
+  return globalThis.__inkwellDevSessionSecret;
 }
 
 function buildSessionCookie(token: string, maxAgeSeconds: number, isHttps: boolean): string {
@@ -95,7 +111,29 @@ export async function prepareRequest(
     };
   }
 
+  if (isVercelRuntime() && !hasConfiguredStorage(router)) {
+    return {
+      ok: false,
+      response: NextResponse.json(
+        { error: "Storage not configured", code: "STORAGE_NOT_CONFIGURED" },
+        { status: 503 }
+      )
+    };
+  }
+
   const secret = getSessionSecret();
+  if (!secret) {
+    return {
+      ok: false,
+      response: NextResponse.json(
+        {
+          error: "Storage not configured (SESSION_SECRET missing or under 32 characters).",
+          code: "SESSION_SECRET_MISSING"
+        },
+        { status: 503 }
+      )
+    };
+  }
   const rawToken = parseCookieValue(req.headers.get("cookie"), getSessionCookieName());
   let sessionId = await verifySignedSessionToken(rawToken, secret);
   let isNewSession = false;
@@ -109,11 +147,14 @@ export async function prepareRequest(
     setCookieHeader = buildSessionCookie(signed, ttlSec, isHttpsRequest(req));
   }
 
+  const rawRealIp = req.headers.get("x-real-ip")?.trim();
+  const ip = rawRealIp || (isVercelRuntime() ? extractClientIp(req.headers) : `local:${sessionId}`);
+
   return {
     ok: true,
     ctx: {
       sessionId,
-      ip: extractClientIp(req.headers),
+      ip,
       countryCode,
       isNewSession,
       setCookieHeader,
@@ -134,26 +175,46 @@ export function withSessionCookie(res: NextResponse, ctx: RequestContext): NextR
 }
 
 export function sseResponse(
-  streamFactory: () => AsyncIterable<unknown>,
-  ctx?: RequestContext
+  streamFactory: (signal: AbortSignal) => AsyncIterable<unknown>,
+  ctx?: RequestContext,
+  requestSignal?: AbortSignal
 ): Response {
   const encoder = new TextEncoder();
+  const ac = new AbortController();
+  if (requestSignal) {
+    if (requestSignal.aborted) {
+      ac.abort(requestSignal.reason);
+    } else {
+      requestSignal.addEventListener("abort", () => ac.abort(requestSignal.reason), { once: true });
+    }
+  }
+
   const stream = new ReadableStream({
     async start(controller) {
       try {
-        for await (const ev of streamFactory()) {
+        for await (const ev of streamFactory(ac.signal)) {
+          if (ac.signal.aborted) break;
           controller.enqueue(encoder.encode(`data: ${JSON.stringify(ev)}\n\n`));
         }
       } catch (err) {
-        const msg = sanitizePublicError(err, "Stream error");
-        controller.enqueue(
-          encoder.encode(
-            `data: ${JSON.stringify({ type: "error", code: "INTERNAL", message: msg, retryable: true })}\n\n`
-          )
-        );
+        if (!ac.signal.aborted) {
+          const msg = sanitizePublicError(err, "Stream error");
+          controller.enqueue(
+            encoder.encode(
+              `data: ${JSON.stringify({ type: "error", code: "INTERNAL", message: msg, retryable: true })}\n\n`
+            )
+          );
+        }
       } finally {
-        controller.close();
+        try {
+          controller.close();
+        } catch {
+          // Stream already closed/cancelled
+        }
       }
+    },
+    cancel(reason) {
+      ac.abort(reason);
     }
   });
 

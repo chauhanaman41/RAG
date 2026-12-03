@@ -1,4 +1,3 @@
-import { getConfig } from "@inkwell/core";
 import { GeminiLLMClient, GroqLLMClient } from "@inkwell/providers";
 
 async function probeGemini() {
@@ -55,30 +54,10 @@ async function probeGroq() {
   };
 }
 
-async function probeCloudflare() {
-  const account = process.env.CF_ACCOUNT_ID;
-  const token = process.env.CF_AI_TOKEN;
-  if (!account || !token) {
-    return { provider: "cloudflare", status: "skipped (no CF_ACCOUNT_ID/CF_AI_TOKEN)" };
-  }
-  const cfg = getConfig().providers;
-  const model = process.env.CF_FALLBACK_LLM || cfg.llms.cloudflare_fallback_order[0]!;
-  const res = await fetch(`https://api.cloudflare.com/client/v4/accounts/${account}/ai/run/${model}`, {
-    method: "POST",
-    headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
-    body: JSON.stringify({
-      messages: [{ role: "user", content: "Say OK." }],
-      max_tokens: 32
-    })
-  });
-  return { provider: "cloudflare", model, status: res.ok ? "ok" : `http_${res.status}` };
-}
-
 async function main() {
   const results = await Promise.all([
     probeGemini().catch((e) => ({ provider: "gemini", status: "error", error: String(e) })),
-    probeGroq().catch((e) => ({ provider: "groq", status: "error", error: String(e) })),
-    probeCloudflare().catch((e) => ({ provider: "cloudflare", status: "error", error: String(e) }))
+    probeGroq().catch((e) => ({ provider: "groq", status: "error", error: String(e) }))
   ]);
   console.log(JSON.stringify({ probed_at: new Date().toISOString(), results }, null, 2));
 }

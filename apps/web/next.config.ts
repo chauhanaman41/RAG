@@ -1,4 +1,31 @@
+import fs from "node:fs";
+import path from "node:path";
 import type { NextConfig } from "next";
+
+function loadRootEnvFile(filename: string, override = false) {
+  const filePath = path.resolve(__dirname, "../..", filename);
+  if (!fs.existsSync(filePath)) return;
+  const lines = fs.readFileSync(filePath, "utf8").split(/\r?\n/);
+  for (const line of lines) {
+    const trimmed = line.trim();
+    if (!trimmed || trimmed.startsWith("#") || !trimmed.includes("=")) continue;
+    const eq = trimmed.indexOf("=");
+    const key = trimmed.slice(0, eq).trim();
+    let val = trimmed.slice(eq + 1).trim();
+    if ((val.startsWith('"') && val.endsWith('"')) || (val.startsWith("'") && val.endsWith("'"))) {
+      val = val.slice(1, -1);
+    }
+    if (override || process.env[key] === undefined) {
+      process.env[key] = val;
+    }
+  }
+}
+
+// Local runs read from repo root .env.local first, with repo root .env as fallback
+if (!process.env.VERCEL) {
+  loadRootEnvFile(".env", false);
+  loadRootEnvFile(".env.local", true);
+}
 
 const csp = [
   "default-src 'self'",

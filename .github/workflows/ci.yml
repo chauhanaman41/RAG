@@ -17,6 +17,7 @@ jobs:
           cache: npm
       - run: npm ci
       - run: npm run typecheck
+      - run: npm run typecheck --workspace=apps/web
       - run: npm run ci:check -- --check-links
       - run: npm test
       - run: npm run build

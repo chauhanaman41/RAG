@@ -1,14 +1,13 @@
 import { ShieldCheck, X } from "lucide-react";
-import type { ModeId, PrivacyNotices } from "@inkwell/core";
+import type { PrivacyNotices } from "@inkwell/core";
 
 interface PrivacyBannerProps {
   notices: PrivacyNotices | null;
-  mode: ModeId;
   open: boolean;
   onDismiss: () => void;
 }
 
-export function PrivacyBanner({ notices, mode, open, onDismiss }: PrivacyBannerProps) {
+export function PrivacyBanner({ notices, open, onDismiss }: PrivacyBannerProps) {
   if (!open || !notices) return null;
 
   return (
@@ -23,7 +22,7 @@ export function PrivacyBanner({ notices, mode, open, onDismiss }: PrivacyBannerP
           <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
             <ShieldCheck size={18} aria-hidden="true" />
             <h2 id="privacy-dialog-title" style={{ margin: 0, fontSize: "1.05rem" }}>
-              Privacy &amp; Free-Tier Data Notice ({mode === "private" ? "Private Mode" : "Standard Mode"})
+              Privacy &amp; Free-Tier Data Notice
             </h2>
           </div>
           <button
@@ -39,8 +38,7 @@ export function PrivacyBanner({ notices, mode, open, onDismiss }: PrivacyBannerP
         <div style={{ marginTop: 12, display: "grid", gap: 10, fontSize: "0.9rem", color: "var(--ink-secondary)" }}>
           <p style={{ margin: 0 }}>{notices.all_modes}</p>
           <div className="info-box">
-            <strong>Active Inference Policy:</strong>{" "}
-            {mode === "private" ? notices.private : notices.standard}
+            <strong>Inference Policy (Gemini &amp; Groq):</strong> {notices.inference}
           </div>
         </div>
 

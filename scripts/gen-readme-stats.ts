@@ -5,18 +5,15 @@ import { computeCapacityStats, getConfig } from "@inkwell/core";
 export function renderCapacityMarkdown(): string {
   const cfg = getConfig();
   const stats = computeCapacityStats(cfg);
-  const pools = cfg.limits.cloudflare_pools;
-  const perIp = cfg.limits.per_ip;
 
   return [
-    `| Pool / Limit | Budget | Estimated Capacity | Reset |`,
+    `| Resource / Quota | Free-Tier Cap | Details | Reset |`,
     `| --- | --- | --- | --- |`,
-    `| Cloudflare Ingest Pool | ${pools.ingest.toLocaleString()} neurons/day | ~${stats.fullDocsPerDay} full 1,000-chunk docs or ~${stats.typicalDocsPerDay} typical 50K-token uploads | 00:00 UTC |`,
-    `| Cloudflare Query Pool | ${pools.query.toLocaleString()} neurons/day | ~${stats.queriesPerDayNoRetry} queries (no retry, ${stats.neuronsPerQueryNoRetry}n) to ~${stats.queriesPerDayAllRetry} queries (all gray-band retries, ${stats.neuronsPerQueryRetry}n) | 00:00 UTC |`,
-    `| Cloudflare Fallback LLM Pool | ${pools.fallback_llm.toLocaleString()} neurons/day | ~${stats.fallbackAnswersLlama8b} answers (\`llama-3.1-8b-instruct-fast\`) / ~${stats.fallbackAnswersGptOss120b} (\`gpt-oss-120b\`) | 00:00 UTC |`,
-    `| Safety Buffer | ${pools.buffer.toLocaleString()} neurons/day | 10% shared headroom | 00:00 UTC |`,
-    `| Per-IP Daily Ceilings | ${perIp.query_neurons_day} query / ${perIp.ingest_neurons_day} ingest neurons | ~${stats.perIpQueriesNoRetry}–${stats.perIpQueriesRetry} queries/day, ~${stats.perIpTypicalDocs} typical docs/day | 00:00 UTC |`,
-    `| Burst Sliding Windows | ${perIp.queries_per_min} queries/min, ${perIp.docs_per_hr} docs/hr | Protects shared 8K TPM and neuron pools | Rolling |`
+    `| Workspace Text Cap | ${stats.maxWorkspaceChars.toLocaleString()} chars/workspace | Up to ${stats.maxWorkspaces} workspaces/session, max ${(stats.maxFileBytes / (1024 * 1024)).toFixed(0)} MB file upload | Per workspace |`,
+    `| Primary LLM (Gemini) | ${(stats.geminiContextChars / 1000).toFixed(0)}k chars full context | Sends full workspace page-marked text with JSON schema enforcement | Midnight PT |`,
+    `| Fallback LLM (Groq) | ${stats.groqTpm.toLocaleString()} TPM / ${stats.groqTpd.toLocaleString()} TPD | Triggered on Gemini 429/5xx; trims to ${(stats.groqContextChars / 1000).toFixed(0)}k keyword-matched chars | Daily 00:00 UTC |`,
+    `| Storage & Cache (Upstash Redis) | ${stats.ttlDays}-day session TTL | Stores per-page doc text + ${Math.round(stats.cacheTtlSeconds / 3600)}h exact-query cache; hourly activity refresh | Rolling |`,
+    `| Per-IP Rate Limits | ${stats.queriesPerMin} queries/min, ${stats.docsPerHr} docs/hr | Protects Gemini/Groq free quotas and Redis writes | Sliding window |`
   ].join("\n");
 }
 

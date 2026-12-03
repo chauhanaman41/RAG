@@ -1,9 +1,11 @@
 import { buildPrivacyNotices, getConfig } from "@inkwell/core";
 import { getSharedRouter } from "@inkwell/providers";
 import { NextResponse } from "next/server";
-import { hasCronAuth } from "@/lib/http";
+import { hasConfiguredStorage, hasCronAuth, hasValidSessionSecret } from "@/lib/http";
 
 export const runtime = "nodejs";
+export const dynamic = "force-dynamic";
+export const maxDuration = 60;
 
 export async function GET(req: Request) {
   const isOwner = hasCronAuth(req);
@@ -11,15 +13,24 @@ export async function GET(req: Request) {
   const status = await router.getStatus(isOwner);
   const cfg = getConfig();
 
-  return NextResponse.json({
+  const configured = {
+    ...(typeof status.configured === "object" && status.configured !== null
+      ? (status.configured as Record<string, unknown>)
+      : {}),
+    storage: hasConfiguredStorage(router),
+    session_secret: hasValidSessionSecret()
+  };
+
+  const res = NextResponse.json({
     ...status,
+    configured,
     privacy_notices: buildPrivacyNotices(cfg.providers),
-    reranker_defaults: cfg.providers.rerankers,
-    dense_refuse_below: cfg.providers.dense_refuse_below,
     limits: {
-      presets: cfg.limits.presets,
       payload_bounds: cfg.limits.payload_bounds,
-      session_advisory: cfg.limits.session_advisory
+      session_advisory: cfg.limits.session_advisory,
+      groq: cfg.limits.groq
     }
   });
+  res.headers.set("Cache-Control", "no-store");
+  return res;
 }

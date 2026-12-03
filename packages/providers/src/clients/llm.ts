@@ -1,4 +1,4 @@
-import { estimateTokens, getModelMaxTokens, type ModeId } from "@inkwell/core";
+import { estimateTokens, getModelMaxTokens } from "@inkwell/core";
 import type { LLMChatRequest, LLMClient, LLMStreamChunk } from "../types";
 
 async function* parseSseStream(
@@ -38,16 +38,13 @@ export class GeminiLLMClient implements LLMClient {
     this.model = model.replace(/^models\//, "");
   }
 
-  supportsMode(mode: ModeId): boolean {
-    return mode === "standard";
-  }
-
   async *streamChat(req: LLMChatRequest): AsyncIterable<LLMStreamChunk> {
-    const maxOutputTokens = Math.min(req.maxTokens, getModelMaxTokens(this.model, 1024));
+    const maxOutputTokens = Math.min(req.maxTokens, getModelMaxTokens(this.model, 8192));
     const url = `https://generativelanguage.googleapis.com/v1beta/models/${this.model}:streamGenerateContent?alt=sse`;
 
     const res = await fetch(url, {
       method: "POST",
+      signal: req.signal,
       headers: {
         "Content-Type": "application/json",
         "x-goog-api-key": this.apiKey
@@ -68,17 +65,24 @@ export class GeminiLLMClient implements LLMClient {
 
     if (!res.ok || !res.body) {
       const errText = await res.text().catch(() => "");
-      throw new Error(`Gemini HTTP ${res.status}: ${errText.slice(0, 200)}`);
+      const err = new Error(`Gemini HTTP ${res.status}: ${errText.slice(0, 200)}`);
+      (err as Error & { status?: number }).status = res.status;
+      throw err;
     }
 
     let inputTokens = estimateTokens(req.system + req.messages.map((m) => m.content).join("\n"));
     let outputTokens = 0;
     let reasoningTokens = 0;
     let accumulated = "";
+    let lastFinishReason: string | undefined;
 
     for await (const raw of parseSseStream(res.body)) {
+      if (req.signal?.aborted) break;
       let chunk: {
-        candidates?: Array<{ content?: { parts?: Array<{ text?: string; thought?: boolean }> } }>;
+        candidates?: Array<{
+          content?: { parts?: Array<{ text?: string; thought?: boolean }> };
+          finishReason?: string;
+        }>;
         usageMetadata?: {
           promptTokenCount?: number;
           candidatesTokenCount?: number;
@@ -91,7 +95,11 @@ export class GeminiLLMClient implements LLMClient {
         continue;
       }
 
-      const parts = chunk.candidates?.[0]?.content?.parts ?? [];
+      const candidate = chunk.candidates?.[0];
+      if (candidate?.finishReason) {
+        lastFinishReason = candidate.finishReason;
+      }
+      const parts = candidate?.content?.parts ?? [];
       for (const p of parts) {
         if (p.text && !p.thought) {
           accumulated += p.text;
@@ -107,6 +115,7 @@ export class GeminiLLMClient implements LLMClient {
 
     yield {
       done: true,
+      finishReason: lastFinishReason,
       usage: {
         input_tokens: inputTokens,
         output_tokens: outputTokens || estimateTokens(accumulated),
@@ -130,14 +139,11 @@ export class GroqLLMClient implements LLMClient {
     this.reasoningEffort = reasoningEffort;
   }
 
-  supportsMode(_mode: ModeId): boolean {
-    return true;
-  }
-
   async *streamChat(req: LLMChatRequest): AsyncIterable<LLMStreamChunk> {
     const maxTokens = Math.min(req.maxTokens, getModelMaxTokens(this.model, 1500));
     const res = await fetch("https://api.groq.com/openai/v1/chat/completions", {
       method: "POST",
+      signal: req.signal,
       headers: {
         Authorization: `Bearer ${this.apiKey}`,
         "Content-Type": "application/json"
@@ -155,17 +161,21 @@ export class GroqLLMClient implements LLMClient {
 
     if (!res.ok || !res.body) {
       const errText = await res.text().catch(() => "");
-      throw new Error(`Groq HTTP ${res.status}: ${errText.slice(0, 200)}`);
+      const err = new Error(`Groq HTTP ${res.status}: ${errText.slice(0, 200)}`);
+      (err as Error & { status?: number }).status = res.status;
+      throw err;
     }
 
     let inputTokens = estimateTokens(req.system + req.messages.map((m) => m.content).join("\n"));
     let outputTokens = 0;
     let reasoningTokens = 0;
     let accumulated = "";
+    let lastFinishReason: string | undefined;
 
     for await (const raw of parseSseStream(res.body)) {
+      if (req.signal?.aborted) break;
       let chunk: {
-        choices?: Array<{ delta?: { content?: string | null } }>;
+        choices?: Array<{ delta?: { content?: string | null }; finish_reason?: string | null }>;
         usage?: {
           prompt_tokens?: number;
           completion_tokens?: number;
@@ -177,7 +187,11 @@ export class GroqLLMClient implements LLMClient {
       } catch {
         continue;
       }
-      const delta = chunk.choices?.[0]?.delta?.content;
+      const choice = chunk.choices?.[0];
+      if (choice?.finish_reason) {
+        lastFinishReason = choice.finish_reason === "length" ? "MAX_TOKENS" : choice.finish_reason;
+      }
+      const delta = choice?.delta?.content;
       if (delta) {
         accumulated += delta;
         yield { delta };
@@ -191,6 +205,7 @@ export class GroqLLMClient implements LLMClient {
 
     yield {
       done: true,
+      finishReason: lastFinishReason,
       usage: {
         input_tokens: inputTokens,
         output_tokens: outputTokens || estimateTokens(accumulated),

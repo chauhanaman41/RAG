@@ -1,34 +1,51 @@
 import {
-  encodeSparseBm25,
-  estimateNeurons,
+  cleanExtractedText,
   getConfig,
-  sanitizeErrorMessage,
-  type IngestBatch
+  MAX_WORKSPACE_CHARS,
+  sha256Hex,
+  splitTextIntoVirtualSections,
+  stripFileExtension,
+  type UnifiedIngestInput
 } from "@inkwell/core";
 import type { ProviderRouter } from "../router";
-import type { DocumentMeta, SessionMeta, VectorPoint } from "../types";
+import type { DocumentMeta, StoredDocumentContent } from "../types";
 
-export interface IngestProgressEvent {
-  type: "progress" | "done" | "error";
-  doc_id: string;
-  batch_index: number;
-  chunks_stored?: number;
-  deduplicated?: boolean;
-  neurons_used?: number;
-  degraded_rung?: number;
-  message?: string;
+export interface UnifiedIngestResult {
+  ok: boolean;
+  status: number;
+  deduplicated: boolean;
+  already_in_workspace?: boolean;
+  message: string;
+  document?: DocumentMeta;
+  workspace_chars: number;
+  max_workspace_chars: number;
 }
 
-export async function* runIngestPipeline(params: {
+function generateDocId(): string {
+  const bytes = new Uint8Array(6);
+  globalThis.crypto.getRandomValues(bytes);
+  const rand = Array.from(bytes)
+    .map((b) => b.toString(16).padStart(2, "0"))
+    .join("");
+  return `doc_${Date.now().toString(36)}_${rand}`;
+}
+
+export function workspaceTotalChars(documents: DocumentMeta[], workspaceId: string): number {
+  return documents
+    .filter((d) => d.workspace_ids.includes(workspaceId))
+    .reduce((sum, d) => sum + (d.char_count ?? 0), 0);
+}
+
+export async function runUnifiedIngest(params: {
   router: ProviderRouter;
   sessionId: string;
   ip: string;
-  batch: IngestBatch;
-}): AsyncIterable<IngestProgressEvent> {
-  const { router, sessionId, ip, batch } = params;
+  input: UnifiedIngestInput;
+}): Promise<UnifiedIngestResult> {
+  const { router, sessionId, ip, input } = params;
   const cfg = getConfig().limits;
+  const maxChars = MAX_WORKSPACE_CHARS;
 
-  // Touch session activity (debounced 1h)
   await router.state.touchSession(
     sessionId,
     cfg.session_advisory.ttl_days,
@@ -46,8 +63,6 @@ export async function* runIngestPipeline(params: {
         {
           id: "default",
           name: "Default Notebook",
-          mode: "ask",
-          instructions: "",
           doc_ids: [],
           created_at: now,
           updated_at: now
@@ -58,254 +73,196 @@ export async function* runIngestPipeline(params: {
     };
   }
 
-  // Ensure workspace exists
-  let workspace = session.workspaces.find((w) => w.id === batch.workspace_id);
-  if (!workspace) {
-    workspace = session.workspaces[0]!;
-  }
+  const workspace =
+    session.workspaces.find((w) => w.id === input.workspace_id) ?? session.workspaces[0]!;
+  const currentWsChars = workspaceTotalChars(session.documents, workspace.id);
 
-  // Per-IP burst cap on first batch of a new document (10 docs/hr)
-  if (batch.batch_index === 0) {
-    const burst = await router.state.checkSlidingWindow(
-      `burst:docs:${ip}`,
-      cfg.per_ip.docs_per_hr,
-      3600
-    );
-    if (!burst.allowed) {
-      yield {
-        type: "error",
-        doc_id: batch.doc_id,
-        batch_index: batch.batch_index,
-        message: "Document upload rate limit reached (10 documents/hour). Please wait before uploading more."
-      };
-      return;
+  // Normalize pages map and full text consistently
+  const cleanedPages: Record<string, string> = {};
+  if (input.pages && Object.keys(input.pages).length > 0) {
+    const sortedKeys = Object.keys(input.pages).sort((a, b) => Number(a) - Number(b));
+    for (const key of sortedKeys) {
+      const cleaned = cleanExtractedText(input.pages[key] ?? "");
+      if (cleaned) cleanedPages[key] = cleaned;
     }
   }
 
-  // Advisory session chunk cap check
-  const existingDoc = session.documents.find((d) => d.doc_id === batch.doc_id);
-  const currentTotalChunks = session.documents.reduce((acc, d) => acc + d.chunk_count, 0);
-  if (!existingDoc && currentTotalChunks + batch.chunks.length > cfg.session_advisory.max_chunks) {
-    yield {
-      type: "error",
-      doc_id: batch.doc_id,
-      batch_index: batch.batch_index,
-      message: `Advisory session limit of ${cfg.session_advisory.max_chunks} chunks reached. Delete a document to make room.`
-    };
-    return;
-  }
+  const fullText =
+    Object.keys(cleanedPages).length > 0
+      ? Object.values(cleanedPages).join("\n\n")
+      : cleanExtractedText(input.text ?? "");
 
-  // SHA-256 deduplication across existing session documents
-  const dupChunks = await router.vector.findByDocHash(sessionId, batch.doc_hash);
-  if (dupChunks.length > 0 && batch.batch_index === 0 && !existingDoc) {
-    const attached = await router.vector.attachDocToWorkspace(
-      sessionId,
-      batch.doc_hash,
-      workspace.id
-    );
-    if (attached.docId && !workspace.doc_ids.includes(attached.docId)) {
-      workspace.doc_ids.push(attached.docId);
-    }
-    const existingMeta = session.documents.find((d) => d.doc_hash === batch.doc_hash);
-    if (existingMeta && !existingMeta.workspace_ids.includes(workspace.id)) {
-      existingMeta.workspace_ids.push(workspace.id);
-    }
-    session.chunk_version += 1;
-    await router.state.saveSessionMeta(session);
-
-    yield {
-      type: "done",
-      doc_id: attached.docId ?? batch.doc_id,
-      batch_index: batch.batch_index,
-      chunks_stored: dupChunks.length,
-      deduplicated: true,
-      neurons_used: 0
-    };
-    return;
-  }
-
-  // Filter out empty or whitespace-only chunks before embedding
-  const validChunks = batch.chunks.filter(
-    (c) => c.text.trim().length > 0 && c.contextual_text.trim().length > 0
-  );
-  if (validChunks.length === 0) {
-    yield {
-      type: "done",
-      doc_id: batch.doc_id,
-      batch_index: batch.batch_index,
-      chunks_stored: 0,
+  if (!fullText) {
+    return {
+      ok: false,
+      status: 400,
       deduplicated: false,
-      neurons_used: 0
+      message: "No readable text found in document.",
+      workspace_chars: currentWsChars,
+      max_workspace_chars: maxChars
     };
-    return;
   }
 
-  // Register document metadata immediately upon batch 0 so Workspace Docs stays synced
-  const estTokens = validChunks.reduce((acc, c) => acc + c.token_count, 0);
-  let docMeta = existingDoc;
-  if (!docMeta && batch.batch_index === 0) {
-    docMeta = {
-      doc_id: batch.doc_id,
-      doc_title: batch.doc_title,
-      doc_hash: batch.doc_hash,
-      template: batch.template,
-      chunk_count: 0,
-      total_tokens: 0,
-      workspace_ids: [workspace.id],
-      status: batch.total_batches > 1 ? "indexing" : "ready",
-      created_at: new Date().toISOString()
-    };
-    session.documents.push(docMeta);
-    if (!workspace.doc_ids.includes(batch.doc_id)) {
-      workspace.doc_ids.push(batch.doc_id);
+  if (Object.keys(cleanedPages).length === 0) {
+    if (input.page_count === null || input.page_count === undefined) {
+      Object.assign(cleanedPages, splitTextIntoVirtualSections(fullText));
+    } else {
+      cleanedPages["1"] = fullText;
+    }
+  }
+
+  const charCount = fullText.length;
+  const docHash = await sha256Hex(fullText);
+  const title = stripFileExtension(input.title);
+
+  // Deduplicate by SHA-256 content hash across the session
+  const existing = session.documents.find((d) => d.doc_hash === docHash);
+  if (existing) {
+    if (existing.workspace_ids.includes(workspace.id)) {
+      return {
+        ok: true,
+        status: 200,
+        deduplicated: true,
+        already_in_workspace: true,
+        message: `Already uploaded: "${existing.title || existing.doc_title}" is already in this workspace.`,
+        document: existing,
+        workspace_chars: currentWsChars,
+        max_workspace_chars: maxChars
+      };
+    }
+
+    if (currentWsChars + (existing.char_count ?? 0) > maxChars) {
+      return {
+        ok: false,
+        status: 413,
+        deduplicated: false,
+        message: `Workspace character limit exceeded (${(currentWsChars + (existing.char_count ?? 0)).toLocaleString()} / ${maxChars.toLocaleString()} chars). Delete a document to make room.`,
+        workspace_chars: currentWsChars,
+        max_workspace_chars: maxChars
+      };
+    }
+
+    existing.workspace_ids.push(workspace.id);
+    if (!workspace.doc_ids.includes(existing.id)) {
+      workspace.doc_ids.push(existing.id);
     }
     workspace.updated_at = new Date().toISOString();
+    session.chunk_version += 1;
     await router.state.saveSessionMeta(session);
-  }
+    await router.state.delByPrefix(`cache:${sessionId}:`);
 
-  // Reserve worst-case ingest neurons atomically (per-IP + global 2,000-neuron pool)
-  const worstCaseNeurons = Math.max(
-    1,
-    estimateNeurons(router.embedder.model, Math.ceil(estTokens * 1.15), 0)
-  );
-  const reservation = await router.reserveNeurons("ingest", ip, worstCaseNeurons);
-  if (!reservation.ok) {
-    if (docMeta) {
-      docMeta.status = "partial";
-      await router.state.saveSessionMeta(session);
-    }
-    yield {
-      type: "error",
-      doc_id: batch.doc_id,
-      batch_index: batch.batch_index,
-      degraded_rung: 6,
-      message: reservation.reason ?? "Daily ingest neuron budget reached; uploads paused until 00:00 UTC."
+    return {
+      ok: true,
+      status: 200,
+      deduplicated: true,
+      already_in_workspace: false,
+      message: `Already uploaded in another workspace; linked "${existing.title || existing.doc_title}" here.`,
+      document: existing,
+      workspace_chars: currentWsChars + (existing.char_count ?? 0),
+      max_workspace_chars: maxChars
     };
-    return;
   }
 
-  yield {
-    type: "progress",
-    doc_id: batch.doc_id,
-    batch_index: batch.batch_index,
-    message: `Embedding batch ${batch.batch_index + 1}/${batch.total_batches}`
+  // Enforce ~300k character workspace cap before storing
+  if (currentWsChars + charCount > maxChars) {
+    return {
+      ok: false,
+      status: 413,
+      deduplicated: false,
+      message: `Workspace limit exceeded: adding "${title}" (${charCount.toLocaleString()} chars) brings total to ${(currentWsChars + charCount).toLocaleString()} / ${maxChars.toLocaleString()} chars. Delete an existing document first.`,
+      workspace_chars: currentWsChars,
+      max_workspace_chars: maxChars
+    };
+  }
+
+  if (session.documents.length >= cfg.session_advisory.max_files) {
+    return {
+      ok: false,
+      status: 413,
+      deduplicated: false,
+      message: `File limit reached (${cfg.session_advisory.max_files} files per session). Delete an existing document first.`,
+      workspace_chars: currentWsChars,
+      max_workspace_chars: maxChars
+    };
+  }
+
+  // Per-IP burst check (protect free Redis writes)
+  const burst = await router.state.checkSlidingWindow(
+    `burst:docs:${ip}`,
+    cfg.per_ip.docs_per_hr,
+    3600
+  );
+  if (!burst.allowed) {
+    const waitSec = burst.retryAfterSeconds ?? 3600;
+    const waitText =
+      waitSec >= 60 ? `~${Math.ceil(waitSec / 60)} minute(s)` : `${waitSec} seconds`;
+    return {
+      ok: false,
+      status: 429,
+      deduplicated: false,
+      message: `Document upload rate limit reached (${cfg.per_ip.docs_per_hr} documents/hour). Please try again in ${waitText}.`,
+      workspace_chars: currentWsChars,
+      max_workspace_chars: maxChars
+    };
+  }
+
+  const now = new Date().toISOString();
+  const id = generateDocId();
+  const pageCount = input.page_count ?? null;
+
+  const contentRecord: StoredDocumentContent = {
+    id,
+    title,
+    doc_hash: docHash,
+    page_count: pageCount,
+    char_count: charCount,
+    pages: cleanedPages,
+    created_at: now
   };
 
-  let vectors: number[][];
-  let actualNeurons = 0;
-  try {
-    const embedded = await router.embedder.embed(validChunks.map((c) => c.contextual_text));
-    vectors = embedded.vectors;
-    actualNeurons = embedded.neuronsUsed;
-    router.recordSuccess("embed:cloudflare");
-  } catch (err) {
-    await router.settleNeurons(reservation, 0);
-    router.recordFailure("embed:cloudflare");
-    if (docMeta) {
-      docMeta.status = "partial";
-      await router.state.saveSessionMeta(session);
-    }
-    yield {
-      type: "error",
-      doc_id: batch.doc_id,
-      batch_index: batch.batch_index,
-      degraded_rung: 6,
-      message: sanitizeErrorMessage(err, "Embedding service unavailable")
-    };
-    return;
+  await router.state.saveDocumentContent(
+    sessionId,
+    contentRecord,
+    cfg.session_advisory.ttl_days
+  );
+
+  const meta: DocumentMeta = {
+    id,
+    doc_id: id,
+    title,
+    doc_title: title,
+    doc_hash: docHash,
+    page_count: pageCount,
+    char_count: charCount,
+    workspace_ids: [workspace.id],
+    status: "ready",
+    created_at: now
+  };
+
+  session.documents.push(meta);
+  if (!workspace.doc_ids.includes(id)) {
+    workspace.doc_ids.push(id);
   }
+  workspace.updated_at = now;
+  session.chunk_version += 1;
+  await router.state.saveSessionMeta(session);
+  await router.state.delByPrefix(`cache:${sessionId}:`);
 
-  await router.settleNeurons(reservation, actualNeurons);
-
-  const points: VectorPoint[] = validChunks.map((c, idx) => ({
-    id: c.chunk_id,
-    dense_vector: vectors[idx] ?? [],
-    sparse_vector: encodeSparseBm25(c.contextual_text, cfg.chunking.sparse_buckets),
-    payload: {
-      session_id: sessionId,
-      workspace_ids: [workspace.id],
-      doc_id: c.doc_id,
-      doc_title: c.doc_title,
-      doc_hash: c.doc_hash,
-      kind: "chunk",
-      template: c.template,
-      chunk_index: c.chunk_index,
-      text: c.text,
-      contextual_text: c.contextual_text,
-      token_count: c.token_count,
-      heading_path: c.heading_path,
-      page: c.page ?? null,
-      bbox: c.bbox ?? null,
-      prev_id: c.prev_id,
-      next_id: c.next_id,
-      keywords: c.keywords,
-      entities: c.entities
-    }
-  }));
-
-  try {
-    await router.vector.ensureCollection();
-    await router.vector.upsertPoints(points);
-  } catch (err) {
-    if (docMeta) {
-      docMeta.status = "partial";
-      await router.state.saveSessionMeta(session);
-    }
-    yield {
-      type: "error",
-      doc_id: batch.doc_id,
-      batch_index: batch.batch_index,
-      degraded_rung: 7,
-      message: sanitizeErrorMessage(err, "Vector database unreachable")
-    };
-    return;
-  }
-
-  // Aggregate upload token log (no content stored)
   console.info(
     JSON.stringify({
-      event: "ingest_batch",
-      batch_chunks: validChunks.length,
-      aggregate_tokens: estTokens,
-      neurons_used: actualNeurons
+      event: "ingest_document",
+      char_count: charCount,
+      page_count: pageCount
     })
   );
 
-  // Update session metadata
-  const targetDoc: DocumentMeta = docMeta ?? {
-    doc_id: batch.doc_id,
-    doc_title: batch.doc_title,
-    doc_hash: batch.doc_hash,
-    template: batch.template,
-    chunk_count: 0,
-    total_tokens: 0,
-    workspace_ids: [workspace.id],
-    status: "indexing",
-    created_at: new Date().toISOString()
-  };
-  targetDoc.chunk_count += validChunks.length;
-  targetDoc.total_tokens += estTokens;
-  targetDoc.status =
-    batch.batch_index + 1 >= batch.total_batches ? "ready" : "indexing";
-  if (!targetDoc.workspace_ids.includes(workspace.id)) {
-    targetDoc.workspace_ids.push(workspace.id);
-  }
-  if (!session.documents.some((d) => d.doc_id === targetDoc.doc_id)) {
-    session.documents.push(targetDoc);
-  }
-  if (!workspace.doc_ids.includes(batch.doc_id)) {
-    workspace.doc_ids.push(batch.doc_id);
-  }
-  workspace.updated_at = new Date().toISOString();
-  session.chunk_version += 1;
-  await router.state.saveSessionMeta(session);
-
-  yield {
-    type: "done",
-    doc_id: batch.doc_id,
-    batch_index: batch.batch_index,
-    chunks_stored: validChunks.length,
+  return {
+    ok: true,
+    status: 201,
     deduplicated: false,
-    neurons_used: actualNeurons
+    message: `Uploaded "${title}" (${charCount.toLocaleString()} chars${pageCount ? `, ${pageCount} pages` : ""}).`,
+    document: meta,
+    workspace_chars: currentWsChars + charCount,
+    max_workspace_chars: maxChars
   };
 }
