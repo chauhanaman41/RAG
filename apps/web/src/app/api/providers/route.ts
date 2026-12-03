@@ -15,12 +15,10 @@ export async function GET(req: Request) {
   const res = NextResponse.json({
     ...status,
     privacy_notices: buildPrivacyNotices(cfg.providers),
-    reranker_defaults: cfg.providers.rerankers,
-    dense_refuse_below: cfg.providers.dense_refuse_below,
     limits: {
-      presets: cfg.limits.presets,
       payload_bounds: cfg.limits.payload_bounds,
-      session_advisory: cfg.limits.session_advisory
+      session_advisory: cfg.limits.session_advisory,
+      groq: cfg.limits.groq
     }
   });
   res.headers.set("Cache-Control", "no-store");

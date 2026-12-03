@@ -30,13 +30,11 @@ function buildSmartExcerpt(source: RetrievedSource, expanded: boolean) {
 
 export function SourcesPanel({
   sources,
-  unreranked,
   selectedSource,
   pulsedIndex,
   onSelectSource
 }: {
   sources: RetrievedSource[];
-  unreranked: boolean;
   selectedSource: RetrievedSource | null;
   pulsedIndex: number | null;
   onSelectSource: (s: RetrievedSource | null) => void;
@@ -82,17 +80,6 @@ export function SourcesPanel({
         canvas.width = viewport.width;
         canvas.height = viewport.height;
         await page.render({ canvasContext: ctx, viewport }).promise;
-        if (selectedSource.bbox && !cancelled) {
-          ctx.strokeStyle = "#D97706";
-          ctx.lineWidth = 3;
-          ctx.fillStyle = "rgba(254, 243, 199, 0.45)";
-          const bx = selectedSource.bbox.x * viewport.width;
-          const by = selectedSource.bbox.y * viewport.height;
-          const bw = selectedSource.bbox.w * viewport.width;
-          const bh = selectedSource.bbox.h * viewport.height;
-          ctx.fillRect(bx, by, bw, bh);
-          ctx.strokeRect(bx, by, bw, bh);
-        }
       } catch {
         if (!cancelled) setPdfNotice("Could not render PDF page preview.");
       }
@@ -106,29 +93,17 @@ export function SourcesPanel({
   return (
     <section aria-label="Retrieved sources">
       <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8, marginBottom: 10 }}>
-        <h2 style={{ margin: 0, fontSize: "0.96rem" }}>
-          Sources ({sources.length}){unreranked ? " · Unreranked (Rung 3)" : ""}
-        </h2>
+        <h2 style={{ margin: 0, fontSize: "0.96rem" }}>Sources ({sources.length})</h2>
       </div>
 
       {sources.length === 0 ? (
-        <div className="info-box muted">No sources retrieved yet. Ask a question to inspect matched passages.</div>
+        <div className="info-box muted">No citations yet. Ask a question to inspect cited pages.</div>
       ) : (
         <ul style={{ listStyle: "none", padding: 0, margin: 0, display: "grid", gap: 10 }}>
           {sources.map((s) => {
             const isExpanded = expandedChunks.has(s.chunk_id);
             const excerpt = buildSmartExcerpt(s, isExpanded);
-            const isNeighbor = s.match_type === "neighbor";
             const isSelected = selectedSource?.chunk_id === s.chunk_id;
-            const badgeText = isNeighbor
-              ? s.expanded_from
-                ? `Expanded from [${s.expanded_from}]`
-                : "Context neighbor"
-              : s.rerank_score !== null
-                ? `Match ${(s.rerank_score * 100).toFixed(0)}%`
-                : s.why && s.why !== "retrieved"
-                  ? s.why
-                  : "Matched";
 
             return (
               <li
@@ -151,32 +126,26 @@ export function SourcesPanel({
                       <strong style={{ fontSize: "0.86rem", wordBreak: "break-word" }}>{s.doc_title}</strong>
                       {s.page && <span className="muted">p. {s.page}</span>}
                     </div>
-                    {s.heading_path.length > 0 && (
-                      <div className="muted" style={{ fontSize: "0.76rem", marginTop: 2 }}>
-                        {s.heading_path.join(" / ")}
-                      </div>
-                    )}
                   </div>
-
-                  <span className="badge" title={s.why}>
-                    {badgeText}
+                  <span className="badge" style={{ flexShrink: 0 }}>
+                    {s.why || "Verified"}
                   </span>
                 </div>
 
-                <p style={{ margin: "8px 0 0", fontSize: "0.85rem", color: "var(--ink-secondary)", lineHeight: 1.5 }}>
-                  {excerpt.prefixEllipsis ? "…" : ""}
+                <p style={{ margin: "8px 0", fontSize: "0.86rem", lineHeight: 1.5, color: "var(--ink-secondary)" }}>
+                  {excerpt.prefixEllipsis && "..."}
                   {excerpt.before}
-                  {excerpt.match && <mark className="highlight-span">{excerpt.match}</mark>}
+                  {excerpt.match ? <mark>{excerpt.match}</mark> : null}
                   {excerpt.after}
-                  {excerpt.suffixEllipsis ? "…" : ""}
+                  {excerpt.suffixEllipsis && "..."}
                 </p>
 
-                <div className="pill-row" style={{ marginTop: 8 }}>
+                <div className="pill-row">
                   {s.text.length > 280 && (
                     <button
                       type="button"
                       className="btn"
-                      style={{ minHeight: 36, padding: "4px 10px", fontSize: "0.78rem" }}
+                      style={{ minHeight: 36, padding: "4px 10px", fontSize: "0.8rem" }}
                       onClick={() =>
                         setExpandedChunks((prev) => {
                           const next = new Set(prev);
@@ -186,19 +155,22 @@ export function SourcesPanel({
                         })
                       }
                     >
-                      {isExpanded ? <ChevronUp size={13} aria-hidden="true" /> : <ChevronDown size={13} aria-hidden="true" />}
-                      <span>{isExpanded ? "Show snippet" : "Show full chunk"}</span>
+                      {isExpanded ? <ChevronUp size={14} aria-hidden="true" /> : <ChevronDown size={14} aria-hidden="true" />}
+                      <span>{isExpanded ? "Show less" : "Show full page"}</span>
                     </button>
                   )}
-                  <button
-                    type="button"
-                    className="btn"
-                    style={{ minHeight: 36, padding: "4px 10px", fontSize: "0.78rem" }}
-                    onClick={() => onSelectSource(isSelected ? null : s)}
-                  >
-                    {isSelected ? <EyeOff size={13} aria-hidden="true" /> : <Eye size={13} aria-hidden="true" />}
-                    <span>{isSelected ? "Hide inspect" : "Inspect"}</span>
-                  </button>
+
+                  {s.page && (
+                    <button
+                      type="button"
+                      className="btn"
+                      style={{ minHeight: 36, padding: "4px 10px", fontSize: "0.8rem" }}
+                      onClick={() => onSelectSource(isSelected ? null : s)}
+                    >
+                      {isSelected ? <EyeOff size={14} aria-hidden="true" /> : <Eye size={14} aria-hidden="true" />}
+                      <span>{isSelected ? "Hide page" : `View page ${s.page}`}</span>
+                    </button>
+                  )}
                 </div>
               </li>
             );
@@ -206,20 +178,23 @@ export function SourcesPanel({
         </ul>
       )}
 
-      {selectedSource && selectedSource.page && (
+      {selectedSource?.page && (
         <div className="card" style={{ marginTop: 12 }}>
-          <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
-            <strong>PDF Page {selectedSource.page} Preview</strong>
-            <button type="button" className="btn" onClick={() => onSelectSource(null)}>
-              Close PDF
+          <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 8 }}>
+            <strong style={{ fontSize: "0.86rem" }}>
+              PDF Page {selectedSource.page} ({selectedSource.doc_title})
+            </strong>
+            <button type="button" className="btn" style={{ minHeight: 34, padding: "4px 10px" }} onClick={() => onSelectSource(null)}>
+              Close
             </button>
           </div>
           {pdfNotice ? (
-            <p className="muted">{pdfNotice}</p>
+            <div className="info-box muted">{pdfNotice}</div>
           ) : (
             <canvas
               ref={canvasRef}
-              style={{ maxWidth: "100%", height: "auto", marginTop: 8, border: "1px solid var(--border)" }}
+              aria-label={`Rendered PDF page ${selectedSource.page} of ${selectedSource.doc_title}`}
+              style={{ width: "100%", height: "auto", borderRadius: 6, border: "1px solid var(--border)" }}
             />
           )}
         </div>

@@ -69,9 +69,9 @@ function tryAnswerMetadataQuestion(
   const asksPageCount =
     /\b(?:how\s+many\s+pages|page\s+count|total\s+pages|number\s+of\s+pages)\b/i.test(q);
   const asksDocList =
-    /^(?:what|which|list|show)\s+(?:all\s+|the\s+)?(?:documents?|files?|docs?|pdfs?)(?:\s+(?:are\s+)?(?:uploaded|loaded|here|in\s+(?:this\s+)?workspace))?\??$/i.test(
+    /^(?:what|which|list|show)\s+(?:me\s+)?(?:all\s+|the\s+|my\s+)?(?:(?:uploaded|loaded|attached|existing|current|workspace)\s+)*(?:documents?|files?|docs?|pdfs?)(?:\s+(?:do\s+i\s+have|are\s+)?(?:uploaded|loaded|attached|here|present|in\s+(?:this\s+|the\s+)?workspace))*[?.!]*$/i.test(
       q
-    ) || /\bhow\s+many\s+(?:documents?|files?|docs?|pdfs?)\b/i.test(q);
+    ) || /\bhow\s+many\s+(?:uploaded\s+)?(?:documents?|files?|docs?|pdfs?)\b/i.test(q);
   const asksCharCount =
     /\b(?:how\s+many\s+char(?:acter)?s|char(?:acter)?\s+count|total\s+char(?:acter)?s|character\s+length)\b/i.test(
       q
@@ -311,14 +311,8 @@ function verifyCitations(
       heading_path: [`Page ${cit.page}`],
       page: cit.page,
       bbox: null,
-      score: 1,
-      dense_score: 0,
-      sparse_score: 0,
-      rrf_score: 0,
-      rerank_score: null,
       highlight_start: span.start,
       highlight_end: span.end,
-      match_type: "retrieved",
       why: `${matched.content.title}, page ${cit.page}`
     });
   }
@@ -405,11 +399,8 @@ export async function* runQueryPipeline(params: {
   if (wsDocsMeta.length === 0) {
     yield {
       type: "router",
-      mode: "standard",
       llm_provider: "none",
-      llm_model: "none",
-      reranker: "none",
-      degraded_rung: 1
+      llm_model: "none"
     };
     yield { type: "sources", sources: [] };
     yield {
@@ -420,14 +411,11 @@ export async function* runQueryPipeline(params: {
       type: "done",
       answerable: "no",
       confidence: 1,
-      follow_ups: [],
       llm_calls_used: 0,
       actual_cost_usd: 0,
       shadow_cost_usd: 0,
       cache_hit: false,
-      degraded_rung: 1,
-      total_ms: Date.now() - startedAt,
-      ttft_ms: Date.now() - startedAt
+      total_ms: Date.now() - startedAt
     };
     return;
   }
@@ -465,24 +453,15 @@ export async function* runQueryPipeline(params: {
         heading_path: ["Metadata"],
         page: 1,
         bbox: null,
-        score: 1,
-        dense_score: 0,
-        sparse_score: 0,
-        rrf_score: 0,
-        rerank_score: null,
         highlight_start: 0,
         highlight_end: Math.min(p1.length, 160),
-        match_type: "retrieved",
         why: "Stored workspace metadata"
       };
     });
     yield {
       type: "router",
-      mode: "standard",
       llm_provider: "metadata",
-      llm_model: "stored-metadata",
-      reranker: "none",
-      degraded_rung: 1
+      llm_model: "stored-metadata"
     };
     yield { type: "sources", sources: metaSources };
     yield { type: "answer.delta", delta: metadataAns.answer };
@@ -490,14 +469,11 @@ export async function* runQueryPipeline(params: {
       type: "done",
       answerable: "yes",
       confidence: 1,
-      follow_ups: [],
       llm_calls_used: 0,
       actual_cost_usd: 0,
       shadow_cost_usd: 0,
       cache_hit: false,
-      degraded_rung: 1,
-      total_ms: Date.now() - startedAt,
-      ttft_ms: Date.now() - startedAt
+      total_ms: Date.now() - startedAt
     };
     return;
   }
@@ -509,12 +485,7 @@ export async function* runQueryPipeline(params: {
     workspaceId,
     docIds: loadedDocs.map((d) => d.content.id),
     chunkVersionHash: String(session?.chunk_version ?? 1),
-    mode: "standard",
-    preset: request.preset,
-    reranker: "verified-citations",
     llm: primaryModel,
-    refuseBelow: 0,
-    confidentAbove: 1,
     question: request.q
   });
 
@@ -660,11 +631,8 @@ export async function* runQueryPipeline(params: {
   if (!structuredResult.found) {
     yield rec({
       type: "router",
-      mode: "standard",
       llm_provider: activeProviderId,
       llm_model: activeModelName,
-      reranker: "verified-citations",
-      degraded_rung: 1,
       banner: fallbackBanner
     });
     yield rec({ type: "sources", sources: [] });
@@ -676,14 +644,11 @@ export async function* runQueryPipeline(params: {
       type: "done",
       answerable: "no",
       confidence: 1,
-      follow_ups: [],
       llm_calls_used: totalCalls,
       actual_cost_usd: 0,
       shadow_cost_usd: calculateShadowCostUsd(allUsages),
       cache_hit: false,
-      degraded_rung: 1,
-      total_ms: Date.now() - startedAt,
-      ttft_ms: Date.now() - startedAt
+      total_ms: Date.now() - startedAt
     };
     yield rec(doneEv);
     await router.state.setJson(cacheKey, { events: cacheable }, limits.payload_bounds.cache_ttl_seconds);
@@ -708,11 +673,8 @@ export async function* runQueryPipeline(params: {
       "Unverified answer: no valid document or page citation matched your uploaded sources.";
     yield rec({
       type: "router",
-      mode: "standard",
       llm_provider: activeProviderId,
       llm_model: activeModelName,
-      reranker: "verified-citations",
-      degraded_rung: 1,
       banner: fallbackBanner ? `${fallbackBanner} · ${unverifiedBanner}` : unverifiedBanner
     });
     yield rec({ type: "sources", sources: [] });
@@ -720,19 +682,15 @@ export async function* runQueryPipeline(params: {
       type: "answer.delta",
       delta: `Unverified (no valid citation confirmed in your uploaded documents):\n\n${verifiedAnswer}`
     });
-    yield rec({ type: "verify", checks: [], unchecked: true });
     const doneEv: SSEEvent = {
       type: "done",
       answerable: "partial",
       confidence: 0.2,
-      follow_ups: [],
       llm_calls_used: totalCalls,
       actual_cost_usd: 0,
       shadow_cost_usd: calculateShadowCostUsd(allUsages),
       cache_hit: false,
-      degraded_rung: 1,
-      total_ms: Date.now() - startedAt,
-      ttft_ms: Date.now() - startedAt
+      total_ms: Date.now() - startedAt
     };
     yield rec(doneEv);
     return;
@@ -740,11 +698,8 @@ export async function* runQueryPipeline(params: {
 
   yield rec({
     type: "router",
-    mode: "standard",
     llm_provider: activeProviderId,
     llm_model: activeModelName,
-    reranker: "verified-citations",
-    degraded_rung: 1,
     banner: fallbackBanner
   });
   yield rec({ type: "sources", sources: verifiedSources });
@@ -779,14 +734,11 @@ export async function* runQueryPipeline(params: {
     type: "done",
     answerable: "yes",
     confidence: 1,
-    follow_ups: [],
     llm_calls_used: totalCalls,
     actual_cost_usd: 0,
     shadow_cost_usd: calculateShadowCostUsd(allUsages),
     cache_hit: false,
-    degraded_rung: 1,
-    total_ms: Date.now() - startedAt,
-    ttft_ms: Date.now() - startedAt
+    total_ms: Date.now() - startedAt
   };
   yield rec(doneEv);
   await router.state.setJson(cacheKey, { events: cacheable }, limits.payload_bounds.cache_ttl_seconds);

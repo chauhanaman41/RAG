@@ -22,11 +22,7 @@ async function collectQuery(
     request: {
       q,
       workspace: "default",
-      thread: "ask",
-      history: [],
-      preset: "balanced",
-      pinned_doc_ids: [],
-      mode: "standard"
+      pinned_doc_ids: []
     }
   })) {
     out.push(ev);
@@ -43,7 +39,6 @@ function makeMockLlm(
   return {
     id,
     model,
-    supportsMode: () => true,
     async *streamChat(opts) {
       attempt += 1;
       const lastUser = [...opts.messages].reverse().find((m) => m.role === "user")?.content ?? "";
@@ -344,7 +339,6 @@ describe("Milestone 3-4: Unified ingest, Redis persistence, grounded JSON answer
     const throwingLlm: LLMClient = {
       id: "gemini",
       model: "gemini-2.5-flash",
-      supportsMode: () => true,
       async *streamChat() {
         throw new Error("LLM MUST NOT BE CALLED FOR METADATA QUESTIONS");
       }
@@ -386,7 +380,6 @@ describe("Milestone 3-4: Unified ingest, Redis persistence, grounded JSON answer
     const quotaGemini: LLMClient = {
       id: "gemini",
       model: "gemini-2.5-flash",
-      supportsMode: () => true,
       async *streamChat() {
         const err = new Error("Gemini HTTP 429: quota exhausted") as Error & { status?: number };
         err.status = 429;
@@ -445,7 +438,6 @@ describe("Milestone 3-4: Unified ingest, Redis persistence, grounded JSON answer
     const quotaGemini: LLMClient = {
       id: "gemini",
       model: "gemini-2.5-flash",
-      supportsMode: () => true,
       async *streamChat() {
         throw quotaError("Gemini");
       }
@@ -453,7 +445,6 @@ describe("Milestone 3-4: Unified ingest, Redis persistence, grounded JSON answer
     const quotaGroq: LLMClient = {
       id: "groq",
       model: "llama-3.3-70b-versatile",
-      supportsMode: () => true,
       async *streamChat() {
         throw quotaError("Groq");
       }

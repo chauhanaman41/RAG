@@ -6,6 +6,7 @@ import { MemoryStateStore, ProviderRouter } from "@inkwell/providers";
 import { GET as getNotebook, DELETE as deleteNotebook } from "../apps/web/src/app/api/notebook/route";
 import { POST as postIngest } from "../apps/web/src/app/api/ingest/route";
 import { GET as getProviders } from "../apps/web/src/app/api/providers/route";
+import { POST as postQuery } from "../apps/web/src/app/api/query/route";
 import { GET as runCronPurge } from "../apps/web/src/app/api/cron/purge/route";
 import {
   GET as getWorkspaces,
@@ -13,7 +14,6 @@ import {
   PATCH as patchWorkspace,
   DELETE as deleteWorkspace
 } from "../apps/web/src/app/api/workspaces/route";
-import { GET as getChunks } from "../apps/web/src/app/api/chunks/route";
 
 function cookieFrom(res: Response): string {
   const raw = res.headers.get("set-cookie");
@@ -51,7 +51,7 @@ describe("Next.js API contract, unified ingest, Redis persistence, 300k cap & pu
     expect(csrfRes.status).toBe(403);
   });
 
-  it("handles unified ingest, deduplication, 300k char cap, workspace attach/detach, and Delete my data", async () => {
+  it("handles unified ingest, deduplication, 300k char cap, workspace attach/detach, consistent server counts & Delete my data", async () => {
     const nbRes = await getNotebook(new Request("http://localhost:3000/api/notebook"));
     expect(nbRes.status).toBe(200);
     const cookie = cookieFrom(nbRes);
@@ -131,7 +131,7 @@ describe("Next.js API contract, unified ingest, Redis persistence, 300k cap & pu
       new Request("http://localhost:3000/api/workspaces", {
         method: "POST",
         headers: { cookie, "content-type": "application/json" },
-        body: JSON.stringify({ name: "Lab Review", mode: "ask" })
+        body: JSON.stringify({ name: "Lab Review" })
       })
     );
     expect(wsRes.status).toBe(201);
@@ -165,13 +165,23 @@ describe("Next.js API contract, unified ingest, Redis persistence, 300k cap & pu
     const detachJson = (await detachDefault.json()) as { deleted: number };
     expect(detachJson.deleted).toBe(0);
 
-    // Verify per-page chunks endpoint reads stored pages from Redis/StateStore
-    const listRes = await getChunks(
-      new Request(`http://localhost:3000/api/chunks?workspace=${ws2.id}`, { headers: { cookie } })
+    // Verify status counts in /api/notebook match metadata query output from /api/query
+    const syncedNb = (await (await getNotebook(new Request("http://localhost:3000/api/notebook", { headers: { cookie } }))).json()) as {
+      workspace_stats: Record<string, { doc_count: number; char_count: number }>;
+    };
+    expect(syncedNb.workspace_stats.default).toEqual({ doc_count: 0, char_count: 0 });
+    expect(syncedNb.workspace_stats[ws2.id]).toEqual({ doc_count: 1, char_count: fullText.length });
+
+    const qRes = await postQuery(
+      new Request("http://localhost:3000/api/query", {
+        method: "POST",
+        headers: { cookie, "content-type": "application/json" },
+        body: JSON.stringify({ q: "List the uploaded documents", workspace: ws2.id })
+      })
     );
-    const { chunks: ws2Pages } = (await listRes.json()) as { chunks: Array<{ page: number; text: string }> };
-    expect(ws2Pages.length).toBe(2);
-    expect(ws2Pages[0]!.page).toBe(1);
+    const qSse = await qRes.text();
+    expect(qSse).toContain("Solar Study");
+    expect(qSse).toContain("2 pages");
 
     await deleteWorkspace(
       new Request(`http://localhost:3000/api/workspaces?workspace_id=${ws2.id}`, {
@@ -194,11 +204,20 @@ describe("Next.js API contract, unified ingest, Redis persistence, 300k cap & pu
     expect(delAll.status).toBe(204);
   });
 
-  it("hides owner telemetry from public /api/providers and purges >7-day expired Redis sessions", async () => {
+  it("exposes only Gemini/Groq/Upstash/Vercel in /api/providers and purges >7-day expired Redis sessions", async () => {
     const pubRes = await getProviders(new Request("http://localhost:3000/api/providers"));
-    const pubJson = (await pubRes.json()) as Record<string, unknown>;
+    const pubJson = (await pubRes.json()) as {
+      groq_tpd?: unknown;
+      configured?: Record<string, unknown>;
+      providers: Array<{ id: string }>;
+      privacy_notices: { all_modes: string; inference: string };
+    };
     expect(pubJson.groq_tpd).toBeUndefined();
     expect(pubJson.configured).toBeDefined();
+    expect(pubJson.providers.map((p) => p.id).sort()).toEqual(["gemini", "groq", "upstash", "vercel"]);
+    expect(`${pubJson.privacy_notices.all_modes} ${pubJson.privacy_notices.inference}`).not.toMatch(
+      /qdrant|cloudflare|jina|cohere/i
+    );
 
     const router = globalThis.__inkwellRouter!;
     const eightDaysAgo = new Date(Date.now() - 8 * 86400 * 1000).toISOString();

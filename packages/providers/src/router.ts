@@ -1,4 +1,4 @@
-import { getConfig, type ModeId } from "@inkwell/core";
+import { getConfig } from "@inkwell/core";
 import { GeminiLLMClient, GroqLLMClient } from "./clients/llm";
 import { MemoryStateStore, UpstashStateStore } from "./stores/state";
 import type { LLMClient, StateStore } from "./types";
@@ -88,7 +88,7 @@ export class ProviderRouter {
     this.circuits.set(providerId, cur);
   }
 
-  async selectLlmChain(_mode: ModeId = "standard", estimatedTokens = 4000): Promise<LLMClient[]> {
+  async selectLlmChain(estimatedTokens = 4000): Promise<LLMClient[]> {
     const cfg = getConfig().limits;
     const day = utcDayKey();
     const chain: LLMClient[] = [];
@@ -131,12 +131,12 @@ export class ProviderRouter {
       redis: !(this.state instanceof MemoryStateStore),
       gemini: Boolean(this.llms.gemini),
       groq: Boolean(this.llms.groq),
-      llm_standard: this.hasConfiguredLlm()
+      has_llm: this.hasConfiguredLlm()
     };
 
     const baseStatus = {
       ok: true,
-      mode_defaults: { standard: "gemini", fallback: "groq" },
+      mode_defaults: { primary: "gemini", fallback: "groq" },
       configured,
       providers: cfg.providers.providers
         .filter((p) => ["gemini", "groq", "upstash", "vercel"].includes(p.id))

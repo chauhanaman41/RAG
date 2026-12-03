@@ -71,29 +71,6 @@ export function extractClientIp(headers: Headers): string {
   return "127.0.0.1";
 }
 
-export function resolveIpCeilings(ip: string): {
-  queryNeuronsDay: number;
-  ingestNeuronsDay: number;
-  natLabel: string | null;
-} {
-  const cfg = getConfig().limits;
-  const allow = cfg.nat_allowlist[ip];
-  if (!allow) {
-    return {
-      queryNeuronsDay: cfg.per_ip.query_neurons_day,
-      ingestNeuronsDay: cfg.per_ip.ingest_neurons_day,
-      natLabel: null
-    };
-  }
-  const maxQuery = Math.floor(cfg.cloudflare_pools.query * cfg.nat_max_pool_share);
-  const maxIngest = Math.floor(cfg.cloudflare_pools.ingest * cfg.nat_max_pool_share);
-  return {
-    queryNeuronsDay: Math.min(maxQuery, cfg.per_ip.query_neurons_day * allow.expected_users),
-    ingestNeuronsDay: Math.min(maxIngest, cfg.per_ip.ingest_neurons_day * allow.expected_users),
-    natLabel: allow.label
-  };
-}
-
 export function isValidCsrfOrigin(
   method: string,
   headers: Headers,

@@ -4,160 +4,74 @@ import {
   buildPrivacyNotices,
   buildQueryCacheKey,
   calculateShadowCostUsd,
-  chunkDocument,
-  clampThresholds,
   cleanExtractedText,
+  computeCapacityStats,
   createSignedSessionToken,
-  detectTemplate,
-  encodeSparseBm25,
-  evaluateGate,
-  expandNeighbors,
   extractCitedSentences,
+  findBestSpan,
   getConfig,
-  IngestBatchSchema,
+  getModelMaxTokens,
   isBlockedCountry,
   isValidCsrfOrigin,
-  mmrSelect,
+  MAX_WORKSPACE_CHARS,
   parseAnswerOutput,
-  resolveIpCeilings,
-  rrfFuse,
-  sparseDotScore,
+  parseStructuredAnswerJson,
+  QueryRequestSchema,
+  sanitizeErrorMessage,
+  stripControlChars,
+  stripFileExtension,
   stripStreamingFences,
-  toRetrievedSources,
+  UnifiedIngestSchema,
   validateProviderRegister,
   validateVizGrounding,
   verifySignedSessionToken,
-  VizSpecSchema,
-  type CandidateChunk
+  VizSpecSchema
 } from "@inkwell/core";
 
 describe("@inkwell/core", () => {
-  it("detects and chunks all 7 templates with prev/next links, keywords, entities, and <=600 tokens", () => {
-    const samples: Array<{ tpl: Parameters<typeof chunkDocument>[0]["template"]; text: string }> = [
-      { tpl: "general", text: "# Intro\nHybrid retrieval pairs dense and sparse vectors.\n\n## Details\nRRF k=60 merges scores." },
-      { tpl: "paper", text: "Abstract\nWe evaluate solar microgrids.\n\n1. Methodology\nEach site uses 24 kW arrays and LFP storage." },
-      { tpl: "contract", text: "1.1 Scope\nProvider retains snapshots for 30 days.\n\n1.2 Termination\nRequires 45 days written notice." },
-      { tpl: "qa", text: "Q1: What is the loan limit?\nA1: Graduate students may borrow 35 books.\n\nQ2: What is the fine?\nA2: $2.50 per hour." },
-      { tpl: "table", text: "| Line | Riders | On-Time |\n| --- | --- | --- |\n| North | 420 | 94.2% |\n| Harbor | 310 | 91.8% |" },
-      { tpl: "thread", text: "From: Alice <a@x.org>\nSubject: Pooler\n\nLatency jumped at 14:10 UTC.\n\nFrom: Bob <b@x.org>\nOn Mon, Alice wrote:\n> Latency jumped\nFixed idle_timeout to 5000 ms." },
-      { tpl: "plain", text: Array.from({ length: 140 }, (_, i) => `Sentence number ${i} tracks system telemetry metrics.`).join(" ") }
-    ];
-
-    for (const s of samples) {
-      const detected = detectTemplate(s.text);
-      expect(detected).toBeTruthy();
-
-      const out = chunkDocument({
-        docId: `doc_${s.tpl}`,
-        docTitle: `Sample ${s.tpl}`,
-        docHash: "a".repeat(64),
-        template: s.tpl,
-        text: s.text
-      });
-
-      expect(out.chunks.length).toBeGreaterThan(0);
-      for (let i = 0; i < out.chunks.length; i++) {
-        const c = out.chunks[i]!;
-        expect(c.token_count).toBeLessThanOrEqual(600);
-        expect(c.contextual_text).toContain(`Sample ${s.tpl}`);
-        expect(c.prev_id).toBe(i === 0 ? null : `${`doc_${s.tpl}`}::c${i - 1}`);
-        expect(c.next_id).toBe(i === out.chunks.length - 1 ? null : `${`doc_${s.tpl}`}::c${i + 1}`);
-      }
-    }
-  });
-
-  it("strips control characters in Zod ingest validation", () => {
-    const parsed = IngestBatchSchema.parse({
-      doc_id: "d1",
-      doc_title: "Bad\u0000Title",
-      doc_hash: "b".repeat(64),
-      total_chunks: 1,
-      batch_index: 0,
-      total_batches: 1,
-      chunks: [
-        {
-          chunk_id: "d1::c0",
-          doc_id: "d1",
-          doc_title: "Bad\u0007Title",
-          doc_hash: "b".repeat(64),
-          chunk_index: 0,
-          text: "Clean\u0001 text here",
-          contextual_text: "[BadTitle]\nClean\u0002 text here",
-          token_count: 5
-        }
-      ]
+  it("strips control chars and enforces bounds in UnifiedIngestSchema and QueryRequestSchema", () => {
+    const parsedIng = UnifiedIngestSchema.parse({
+      title: "Bad\u0000Title.pdf",
+      workspace_id: "default",
+      text: "Clean\u0001 text here",
+      page_count: 1,
+      pages: { "1": "Clean\u0002 page" },
+      source_type: "pdf"
     });
-    expect(parsed.doc_title).toBe("BadTitle");
-    expect(parsed.chunks[0]!.text).toBe("Clean text here");
-  });
+    expect(parsedIng.title).toBe("BadTitle.pdf");
+    expect(parsedIng.text).toBe("Clean text here");
+    expect(parsedIng.pages?.["1"]).toBe("Clean page");
+    expect(MAX_WORKSPACE_CHARS).toBe(300_000);
 
-  it("encodes sparse BM25 into 2^20 buckets and ranks matching text higher", () => {
-    const q = encodeSparseBm25("Qdrant heartbeat purge");
-    const hit = encodeSparseBm25("Daily cron runs Qdrant heartbeat and purge checks.");
-    const miss = encodeSparseBm25("Chocolate sourdough baking instructions");
-
-    for (const idx of q.indices) {
-      expect(idx).toBeGreaterThanOrEqual(0);
-      expect(idx).toBeLessThan(1048576);
-    }
-    expect(sparseDotScore(q, hit)).toBeGreaterThan(sparseDotScore(q, miss));
-  });
-
-  it("performs RRF fusion with +10% entity boost, MMR lambda 0.7, and neighbor expansion", () => {
-    const makeChunk = (id: string, vec: number[], entities: string[] = [], prev: string | null = null, next: string | null = null) => ({
-      chunk_id: id,
-      doc_id: "d1",
-      doc_title: "Doc",
-      doc_hash: "c".repeat(64),
-      workspace_ids: ["default"],
-      kind: "chunk" as const,
-      text: `Chunk ${id}`,
-      contextual_text: `Chunk ${id}`,
-      token_count: 100,
-      heading_path: [],
-      prev_id: prev,
-      next_id: next,
-      keywords: [],
-      entities,
-      dense_vector: vec,
-      dense_score: 0.8
+    const parsedQ = QueryRequestSchema.parse({
+      q: "What is\u0007 the limit?",
+      workspace: "default"
     });
-
-    const c1 = makeChunk("c1", [1, 0, 0], ["Meridian"], null, "c2");
-    const c2 = makeChunk("c2", [0.99, 0.1, 0], [], "c1", "c3");
-    const c3 = makeChunk("c3", [0, 1, 0], ["Qdrant"], "c2", null);
-
-    const fused = rrfFuse([c2, c1, c3], [c1, c2], { queryEntities: ["Meridian"] });
-    expect(fused[0]!.chunk_id).toBe("c1");
-
-    const mmr = mmrSelect(fused, [1, 0, 0], 0.7, 2);
-    expect(mmr.map((m) => m.chunk_id)).toEqual(["c1", "c3"]);
-
-    const lookup = new Map([
-      ["c1", c1],
-      ["c2", c2],
-      ["c3", c3]
-    ]);
-    const expanded = expandNeighbors([c1], lookup, 3500, 1);
-    expect(expanded.map((e) => e.chunk_id)).toEqual(["c1", "c2"]);
+    expect(parsedQ.q).toBe("What is the limit?");
+    expect(parsedQ.pinned_doc_ids).toEqual([]);
   });
 
-  it("clamps Lab thresholds and evaluates normal, gray-band, rung 3, and rung 6 gates", () => {
-    const base = getConfig().providers.rerankers.cloudflare!;
-    expect(clampThresholds(0.01, base)).toMatchObject({ refuse_below: 0.05, confident_above: 0.55 });
-    expect(clampThresholds(0.75, base)).toMatchObject({ refuse_below: 0.75, confident_above: 0.85 });
-    expect(clampThresholds(0.95, base)).toMatchObject({ refuse_below: 0.8, confident_above: 0.9 });
+  it("parses structured JSON answers (direct and fenced) and rejects malformed payloads", () => {
+    const direct = parseStructuredAnswerJson(
+      JSON.stringify({
+        found: true,
+        answer: "Spark uses watermarks [1].",
+        citations: [{ doc: "Guide.pdf", page: 2 }],
+        visual: null
+      })
+    );
+    expect(direct?.found).toBe(true);
+    expect(direct?.citations).toEqual([{ doc: "Guide.pdf", page: 2 }]);
 
-    const t = clampThresholds(0.25, base);
-    expect(evaluateGate({ topScore: 0.15, thresholds: t, unreranked: false, denseRefuseBelow: 0.42, bm25Only: false })).toBe("refuse");
-    expect(evaluateGate({ topScore: 0.35, thresholds: t, unreranked: false, denseRefuseBelow: 0.42, bm25Only: false, alreadyRetried: false })).toBe("retry");
-    expect(evaluateGate({ topScore: 0.35, thresholds: t, unreranked: false, denseRefuseBelow: 0.42, bm25Only: false, alreadyRetried: true })).toBe("proceed");
-    expect(evaluateGate({ topScore: 0.65, thresholds: t, unreranked: false, denseRefuseBelow: 0.42, bm25Only: false })).toBe("proceed");
-    expect(evaluateGate({ topScore: 0.3, thresholds: t, unreranked: true, denseRefuseBelow: 0.42, bm25Only: false })).toBe("refuse");
-    expect(evaluateGate({ topScore: 0.9, thresholds: t, unreranked: false, denseRefuseBelow: 0.42, bm25Only: true })).toBe("passages_only");
+    const fenced = parseStructuredAnswerJson(
+      '```json\n{"found": false, "answer": "This isn\'t covered in your uploaded documents.", "citations": [], "visual": null}\n```'
+    );
+    expect(fenced?.found).toBe(false);
+
+    expect(parseStructuredAnswerJson("not json at all")).toBeNull();
   });
 
-  it("parses fuzzed LLM output and rejects ungrounded numeric visuals", () => {
+  it("validates grounded numeric visuals and rejects ungrounded numbers", () => {
     const raw = [
       "Revenue grew to $450k in Q2 [1]. Cost stayed flat [2].",
       "```viz",
@@ -171,7 +85,7 @@ describe("@inkwell/core", () => {
       }),
       "```",
       "```json",
-      JSON.stringify({ answerable: "yes", confidence: 0.92, follow_ups: ["What about Q3?"] }),
+      JSON.stringify({ answerable: "yes", confidence: 0.92, follow_ups: [] }),
       "```"
     ].join("\n");
 
@@ -188,14 +102,8 @@ describe("@inkwell/core", () => {
         doc_title: "Q2 Report",
         text: "Q2 revenue reached $450k total.",
         heading_path: [],
-        score: 0.9,
-        dense_score: 0.9,
-        sparse_score: 1,
-        rrf_score: 0.03,
-        rerank_score: 0.9,
         highlight_start: 0,
-        highlight_end: 20,
-        match_type: "retrieved" as const
+        highlight_end: 20
       }
     ];
 
@@ -211,31 +119,26 @@ describe("@inkwell/core", () => {
     expect(extractCitedSentences(parsed.markdown).length).toBe(2);
   });
 
-  it("isolates exact-hash cache keys across mode, preset, workspace, and thresholds", async () => {
+  it("isolates exact-hash cache keys across session, workspace, docs, llm, and question", async () => {
     const base = {
       sessionId: "s1",
       workspaceId: "default",
       docIds: ["d1"],
       chunkVersionHash: "1",
-      mode: "standard" as const,
-      preset: "balanced" as const,
-      reranker: "bge-reranker-base",
       llm: "gemini-2.5-flash",
-      refuseBelow: 0.25,
-      confidentAbove: 0.55,
       question: "What is the SLA?"
     };
     const k1 = await buildQueryCacheKey(base);
     const kNorm = await buildQueryCacheKey({ ...base, question: "  what  is the  SLA? " });
-    const kMode = await buildQueryCacheKey({ ...base, mode: "private" });
-    const kThresh = await buildQueryCacheKey({ ...base, refuseBelow: 0.35 });
+    const kLlm = await buildQueryCacheKey({ ...base, llm: "openai/gpt-oss-120b" });
+    const kWs = await buildQueryCacheKey({ ...base, workspaceId: "ws2" });
 
     expect(k1).toBe(kNorm);
-    expect(k1).not.toBe(kMode);
-    expect(k1).not.toBe(kThresh);
+    expect(k1).not.toBe(kLlm);
+    expect(k1).not.toBe(kWs);
   });
 
-  it("enforces EEA/UK/CH geo-block, CSRF origin checks, HMAC cookies, and NAT 20% caps", async () => {
+  it("enforces EEA/UK/CH geo-block, CSRF origin checks, and HMAC cookies", async () => {
     expect(isBlockedCountry("DE")).toBe(true);
     expect(isBlockedCountry("GB")).toBe(true);
     expect(isBlockedCountry("CH")).toBe(true);
@@ -250,18 +153,20 @@ describe("@inkwell/core", () => {
     const token = await createSignedSessionToken("sess_12345678", "my-secret-key-32chars");
     expect(await verifySignedSessionToken(token, "my-secret-key-32chars")).toBe("sess_12345678");
     expect(await verifySignedSessionToken(`${token}x`, "my-secret-key-32chars")).toBeNull();
-
-    expect(resolveIpCeilings("1.2.3.4").queryNeuronsDay).toBe(150);
   });
 
-  it("gates privacy notices strictly on register status and 90-day freshness", () => {
+  it("gates privacy notices to Gemini, Groq, Upstash, and Vercel and audits 90-day freshness", () => {
     const cfg = getConfig().providers;
+    expect(cfg.providers.map((p) => p.id).sort()).toEqual(["gemini", "groq", "upstash", "vercel"]);
     expect(validateProviderRegister(cfg).valid).toBe(true);
+
     const notices = buildPrivacyNotices(cfg);
     expect(auditPrivacyNotices(notices, cfg).valid).toBe(true);
+    expect(notices.all_modes).not.toMatch(/qdrant|cloudflare|jina|cohere/i);
+    expect(notices.inference).not.toMatch(/qdrant|cloudflare|jina|cohere/i);
     expect(notices.all_modes).not.toContain("no-training");
 
-    const poisoned = { ...notices, standard: "Inference uses Google Gemini (no-training guaranteed)." };
+    const poisoned = { ...notices, inference: "Primary grounded inference uses Google Gemini (no-training guaranteed)." };
     expect(auditPrivacyNotices(poisoned, cfg).valid).toBe(false);
 
     const staleCfg = structuredClone(cfg);
@@ -270,7 +175,14 @@ describe("@inkwell/core", () => {
     expect(validateProviderRegister(staleCfg).valid).toBe(false);
   });
 
-  it("computes shadow USD cost while actual cost remains 0", () => {
+  it("computes free-tier capacity stats and keeps actual cost at $0.00", () => {
+    const stats = computeCapacityStats(getConfig());
+    expect(stats.maxWorkspaceChars).toBe(300_000);
+    expect(stats.geminiContextChars).toBe(300_000);
+    expect(stats.groqContextChars).toBe(18_000);
+    expect(stats.groqTpm).toBe(8000);
+    expect(stats.groqTpd).toBe(200_000);
+
     const usd = calculateShadowCostUsd([
       { model: "gemini-2.5-flash", input_tokens: 10000, output_tokens: 1000 }
     ]);
@@ -278,7 +190,7 @@ describe("@inkwell/core", () => {
     expect(getConfig().pricing.actual_cost_usd).toBe(0);
   });
 
-  it("cleans PDF soft-hyphens and preserves code blocks and Markdown tables without dropping symbol-heavy lines", () => {
+  it("cleans PDF soft-hyphens, preserves code blocks/tables, and strips only file extension for titles", () => {
     const dirty = [
       "The pho- tograph was col- lected from a lan- guage corpus.\u0000",
       "SELECT COUNT(*) FROM events -- SQL comment",
@@ -296,18 +208,10 @@ describe("@inkwell/core", () => {
     expect(cleaned).toContain("~~~|||");
     expect(cleaned).toContain("| Valley Shuttle | 96.5 |");
 
-    const tableOut = chunkDocument({
-      docId: "t1",
-      docTitle: "Transit Metrics",
-      docHash: "d".repeat(64),
-      template: "table",
-      text: "| Line | On-Time % |\n| --- | --- |\n| Valley Shuttle | 96.5 |"
-    });
-    expect(tableOut.chunks[0]!.text).toContain("| Valley Shuttle | 96.5 |");
-    expect(tableOut.chunks[0]!.contextual_text).toContain("Row 1: Line = Valley Shuttle, On-Time % = 96.5.");
+    expect(stripFileExtension("Unit 6 and 7.v2.pdf")).toBe("Unit 6 and 7.v2");
   });
 
-  it("suppresses streaming viz/json fences and verifies only sentences with [n] citations", () => {
+  it("suppresses streaming viz/json fences cleanly", () => {
     const streaming = "Here is a summary intro.\n\nRevenue grew to $450k [1].\n```viz\n{\"type\":\"bar\"";
     const s = stripStreamingFences(streaming);
     expect(s.sketchingViz).toBe(true);
@@ -317,36 +221,6 @@ describe("@inkwell/core", () => {
     const parsed = parseAnswerOutput(`${streaming},"title":"Rev","items":[{"label":"A","value":1},{"label":"B","value":2}]}\n\`\`\`\n\`\`\``);
     expect(parsed.markdown).not.toContain("```");
     expect(parsed.viz?.type).toBe("bar");
-
-    const cited = extractCitedSentences(
-      "Welcome to the overview without citations. Next, uptime reached 99.4% [1]. Costs stayed flat [2]."
-    );
-    expect(cited.length).toBe(2);
-    expect(cited.every((c) => c.citations.length > 0)).toBe(true);
-  });
-
-  it("marks neighbor-expanded chunks with match_type='neighbor' and avoids dense=0.00", () => {
-    const base = {
-      doc_id: "d1",
-      doc_title: "Doc",
-      doc_hash: "e".repeat(64),
-      workspace_ids: ["default"],
-      kind: "chunk" as const,
-      token_count: 100,
-      heading_path: [],
-      keywords: [],
-      entities: []
-    };
-    const c1: CandidateChunk = { ...base, chunk_id: "c1", text: "Primary hit text.", contextual_text: "Primary", prev_id: null, next_id: "c2", dense_score: 0.85, rerank_score: 0.78 };
-    const c2: CandidateChunk = { ...base, chunk_id: "c2", text: "Adjacent neighbor context.", contextual_text: "Neighbor", prev_id: "c1", next_id: null };
-    const expanded = expandNeighbors([c1], new Map<string, CandidateChunk>([["c1", c1], ["c2", c2]]), 3500, 1);
-    const sources = toRetrievedSources(expanded, "primary hit");
-
-    expect(sources[0]!.match_type).toBe("retrieved");
-    expect(sources[1]!.match_type).toBe("neighbor");
-    expect(sources[1]!.expanded_from).toBe(1);
-    expect(sources[1]!.why).toBe("Expanded from [1]");
-    expect(sources[1]!.why).not.toContain("dense=0.00");
   });
 
   it("supports only table, bar, line, and flow schemas and rejects removed visual types", () => {
@@ -372,7 +246,6 @@ describe("@inkwell/core", () => {
       expect(VizSpecSchema.safeParse({ type: removedType, title: "Old" }).success).toBe(false);
     }
 
-    // Empty or dangling flow edge fails grounding
     expect(
       validateVizGrounding(
         {
@@ -384,5 +257,65 @@ describe("@inkwell/core", () => {
         []
       ).grounded
     ).toBe(false);
+  });
+
+  it("locates best highlight spans in source pages for query terms", () => {
+    const page = "Introductory paragraph about storage engines. Hive VARCHAR holds up to 65355 bytes here.";
+    const hit = findBestSpan(page, "VARCHAR limit in Hive");
+    expect(page.slice(hit.start, hit.end)).toContain("Hive");
+
+    const miss = findBestSpan(page, "unrelated zebra");
+    expect(miss.start).toBe(0);
+    expect(miss.end).toBeGreaterThan(0);
+  });
+
+  it("validates table numeric cells and 0.5% tolerance in validateVizGrounding", () => {
+    const sources = [
+      {
+        index: 1,
+        chunk_id: "c1",
+        doc_id: "d1",
+        doc_title: "Benchmarks",
+        text: "Throughput reached 200 MB/s and p99 latency dropped to 12.5 ms.",
+        heading_path: [],
+        highlight_start: 0,
+        highlight_end: 20
+      }
+    ];
+
+    const okTable = validateVizGrounding(
+      {
+        type: "table",
+        title: "Benchmarks",
+        headers: ["Metric", "Value"],
+        rows: [["Throughput", 200], ["p99 latency", "12.5 ms"]]
+      },
+      sources
+    );
+    expect(okTable.grounded).toBe(true);
+
+    const badTable = validateVizGrounding(
+      {
+        type: "table",
+        title: "Benchmarks",
+        headers: ["Metric", "Value"],
+        rows: [["Invented", 888]]
+      },
+      sources
+    );
+    expect(badTable.grounded).toBe(false);
+    expect(badTable.ungroundedNumbers).toContain(888);
+  });
+
+  it("strips dangerous control characters while preserving tabs and newlines", () => {
+    expect(stripControlChars("Line1\n\tLine2\u0000\u0007")).toBe("Line1\n\tLine2");
+  });
+
+  it("returns configured model max tokens and scrubs URLs and tokens from errors", () => {
+    expect(getModelMaxTokens("gemini-3.5-flash-lite")).toBe(2048);
+    expect(getModelMaxTokens("unknown-model", 1024)).toBe(1024);
+
+    const safe = sanitizeErrorMessage(new Error("Request to https://example.com/secret?k=1 failed"));
+    expect(safe).not.toContain("https://example.com");
   });
 });

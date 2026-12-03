@@ -60,11 +60,7 @@ async function main() {
       request: {
         q: q.q,
         workspace: "default",
-        thread: "ask",
-        history: [],
-        preset: "balanced",
-        pinned_doc_ids: [],
-        mode: "standard"
+        pinned_doc_ids: []
       }
     })) {
       if (ev.type === "answer.delta") text += ev.delta;

@@ -34,6 +34,15 @@ export async function GET(req: Request) {
       existingBeforeTouch === null;
 
     const docs = session?.documents ?? [];
+    const workspaces = session?.workspaces ?? [];
+    const workspaceStats: Record<string, { doc_count: number; char_count: number }> = {};
+    for (const ws of workspaces) {
+      const wsDocs = docs.filter((d) => d.workspace_ids.includes(ws.id));
+      workspaceStats[ws.id] = {
+        doc_count: wsDocs.length,
+        char_count: workspaceTotalChars(docs, ws.id)
+      };
+    }
     const totalChars = workspaceTotalChars(docs, "default");
     const totalAllChars = docs.reduce((sum, d) => sum + (d.char_count ?? 0), 0);
 
@@ -42,7 +51,8 @@ export async function GET(req: Request) {
       evicted,
       last_active_at: session?.last_active_at ?? new Date().toISOString(),
       documents: docs,
-      workspaces: session?.workspaces ?? [],
+      workspaces,
+      workspace_stats: workspaceStats,
       total_chars: totalAllChars,
       default_workspace_chars: totalChars,
       max_workspace_chars: MAX_WORKSPACE_CHARS

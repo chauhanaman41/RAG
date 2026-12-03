@@ -55,8 +55,6 @@ export async function POST(req: Request) {
   const ws = {
     id: `ws_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`,
     name: parsed.data.name,
-    mode: "ask" as const,
-    instructions: parsed.data.instructions,
     doc_ids: [],
     created_at: now,
     updated_at: now
@@ -93,8 +91,6 @@ export async function PATCH(req: Request) {
     const ws = session.workspaces.find((w) => w.id === data.workspace_id);
     if (!ws) return withSessionCookie(NextResponse.json({ error: "Workspace not found" }, { status: 404 }), ctx);
     if (data.name !== undefined) ws.name = data.name;
-    if (data.mode !== undefined) ws.mode = data.mode;
-    if (data.instructions !== undefined) ws.instructions = data.instructions;
     ws.updated_at = new Date().toISOString();
     session.chunk_version += 1;
     await ctx.router.state.saveSessionMeta(session);

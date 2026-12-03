@@ -212,3 +212,21 @@ export function extractNumbers(text: string): number[] {
   }
   return nums;
 }
+
+/**
+ * Finds the best matching character span in text for a user query.
+ */
+export function findBestSpan(text: string, query: string): { start: number; end: number } {
+  if (!text) return { start: 0, end: 0 };
+  const lower = text.toLowerCase();
+  const terms = tokenizeWords(query);
+  for (const term of terms) {
+    const idx = lower.indexOf(term);
+    if (idx >= 0) {
+      const start = Math.max(0, idx - 30);
+      const end = Math.min(text.length, idx + term.length + 90);
+      return { start, end };
+    }
+  }
+  return { start: 0, end: Math.min(text.length, 160) };
+}

@@ -1,4 +1,4 @@
-import { estimateTokens, getModelMaxTokens, type ModeId } from "@inkwell/core";
+import { estimateTokens, getModelMaxTokens } from "@inkwell/core";
 import type { LLMChatRequest, LLMClient, LLMStreamChunk } from "../types";
 
 async function* parseSseStream(
@@ -36,10 +36,6 @@ export class GeminiLLMClient implements LLMClient {
     model = "gemini-2.5-flash"
   ) {
     this.model = model.replace(/^models\//, "");
-  }
-
-  supportsMode(mode: ModeId): boolean {
-    return mode === "standard";
   }
 
   async *streamChat(req: LLMChatRequest): AsyncIterable<LLMStreamChunk> {
@@ -130,10 +126,6 @@ export class GroqLLMClient implements LLMClient {
   ) {
     this.model = model;
     this.reasoningEffort = reasoningEffort;
-  }
-
-  supportsMode(_mode: ModeId): boolean {
-    return true;
   }
 
   async *streamChat(req: LLMChatRequest): AsyncIterable<LLMStreamChunk> {

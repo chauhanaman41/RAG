@@ -62,8 +62,6 @@ export async function runUnifiedIngest(params: {
         {
           id: "default",
           name: "Default Notebook",
-          mode: "ask",
-          instructions: "",
           doc_ids: [],
           created_at: now,
           updated_at: now

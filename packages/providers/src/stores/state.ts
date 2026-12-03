@@ -16,8 +16,6 @@ function defaultSessionMeta(sessionId: string): SessionMeta {
       {
         id: "default",
         name: "Default Notebook",
-        mode: "ask",
-        instructions: "",
         doc_ids: [],
         created_at: now,
         updated_at: now
@@ -52,7 +50,7 @@ export class MemoryStateStore implements StateStore {
     key: string,
     worstCase: number,
     ceiling: number,
-    ttlSeconds = getConfig().limits.cloudflare_pools.key_ttl_seconds
+    ttlSeconds = 172800
   ): Promise<ReserveResult> {
     const existing = this.getEntry(key);
     const current = typeof existing?.value === "number" ? existing.value : 0;
@@ -271,7 +269,7 @@ export class UpstashStateStore implements StateStore {
     key: string,
     worstCase: number,
     ceiling: number,
-    ttlSeconds = getConfig().limits.cloudflare_pools.key_ttl_seconds
+    ttlSeconds = 172800
   ): Promise<ReserveResult> {
     const [okFlag, val] = await this.cmd<[number, number]>([
       "EVAL",

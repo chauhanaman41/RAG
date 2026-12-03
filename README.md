@@ -255,14 +255,13 @@ The table below reports actual observed outputs from running `eval/golden_set.js
 ### 10.1 Capacity & Rate-Limit Matrix (Generated from `config/`)
 
 <!-- GENERATED:CAPACITY_START -->
-| Pool / Limit | Budget | Estimated Capacity | Reset |
+| Resource / Quota | Free-Tier Cap | Details | Reset |
 | --- | --- | --- | --- |
-| Cloudflare Ingest Pool | 2,000 neurons/day | ~4 full 1,000-chunk docs or ~37 typical 50K-token uploads | 00:00 UTC |
-| Cloudflare Query Pool | 3,000 neurons/day | ~909 queries (no retry, 3.3n) to ~517 queries (all gray-band retries, 5.8n) | 00:00 UTC |
-| Cloudflare Fallback LLM Pool | 4,000 neurons/day | ~125 answers (`llama-3.1-8b-instruct-fast`) / ~18 (`gpt-oss-120b`) | 00:00 UTC |
-| Safety Buffer | 1,000 neurons/day | 10% shared headroom | 00:00 UTC |
-| Per-IP Daily Ceilings | 150 query / 600 ingest neurons | ~45–25 queries/day, ~11 typical docs/day | 00:00 UTC |
-| Burst Sliding Windows | 10 queries/min, 10 docs/hr | Protects shared 8K TPM and neuron pools | Rolling |
+| Workspace Text Cap | 300,000 chars/workspace | Up to 3 workspaces/session, max 15 MB file upload | Per workspace |
+| Primary LLM (Gemini) | 300k chars full context | Sends full workspace page-marked text with JSON schema enforcement | Midnight PT |
+| Fallback LLM (Groq) | 8,000 TPM / 200,000 TPD | Triggered on Gemini 429/5xx; trims to 18k keyword-matched chars | Daily 00:00 UTC |
+| Storage & Cache (Upstash Redis) | 7-day session TTL | Stores per-page doc text + 24h exact-query cache; hourly activity refresh | Rolling |
+| Per-IP Rate Limits | 10 queries/min, 10 docs/hr | Protects Gemini/Groq free quotas and Redis writes | Sliding window |
 <!-- GENERATED:CAPACITY_END -->
 
 ### 10.2 Measured Latency, Token & Cost Breakdown

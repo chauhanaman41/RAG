@@ -19,7 +19,11 @@ export function validateProviderRegister(
   now: Date = new Date()
 ): { valid: boolean; errors: string[] } {
   const errors: string[] = [];
+  const allowedIds = new Set(["gemini", "groq", "upstash", "vercel"]);
   for (const p of cfg.providers) {
+    if (!allowedIds.has(p.id)) {
+      errors.push(`Unexpected provider in register: ${p.id}`);
+    }
     try {
       new URL(p.source_url);
     } catch {
@@ -32,24 +36,23 @@ export function validateProviderRegister(
   return { valid: errors.length === 0, errors };
 }
 
-function describePolicy(entry: ProviderRegisterEntry | undefined, now: Date, extra?: string): string {
+function describePolicy(entry: ProviderRegisterEntry | undefined, now: Date): string {
   if (!entry) return "status unavailable";
   if (isEligibleNoTraining(entry, now)) {
-    return `${extra ? `${extra}; ` : ""}no-training verified (${entry.checked_on})`;
+    return `no-training verified (${entry.checked_on})`;
   }
   if (entry.training_policy === "trains") {
-    return `${extra ? `${extra}; ` : ""}allows product improvement/training`;
+    return "allows product improvement/training";
   }
   if (entry.training_policy === "opted-out") {
-    return `${extra ? `${extra}; ` : ""}opted out${entry.opt_out_recorded_on ? ` on ${entry.opt_out_recorded_on}` : ""}`;
+    return `opted out${entry.opt_out_recorded_on ? ` on ${entry.opt_out_recorded_on}` : ""}`;
   }
-  return `${extra ? `${extra}; ` : ""}DPA training clause pending verification`;
+  return "DPA training clause pending verification";
 }
 
 export interface PrivacyNotices {
   all_modes: string;
-  standard: string;
-  private: string;
+  inference: string;
 }
 
 export function buildPrivacyNotices(
@@ -59,8 +62,6 @@ export function buildPrivacyNotices(
   const byId = new Map(cfg.providers.map((p) => [p.id, p]));
   const vercel = byId.get("vercel");
   const upstash = byId.get("upstash");
-  const qdrant = byId.get("qdrant");
-  const cloudflare = byId.get("cloudflare");
   const gemini = byId.get("gemini");
   const groq = byId.get("groq");
 
@@ -71,19 +72,14 @@ export function buildPrivacyNotices(
   const all_modes =
     `Hosted on Vercel Hobby: by default, Hobby allows user content to be used for AI model training and shared with third parties for training; ` +
     `${vercelOptOut}, though Hobby accounts cannot opt out of non-training product-improvement use. ` +
-    `Cached up to 24h in Upstash Redis (audit logs may include IP addresses; ${describePolicy(upstash, now)}), ` +
-    `and stored in Qdrant Cloud (${qdrant?.data_location ?? "AWS Cloud"}; ${describePolicy(qdrant, now)}). ` +
-    `Notebooks expire 7 days after last opened or changed; use Delete my data to erase notebook content immediately (24-hour cache entries and provider audit logs follow their own retention schedules).`;
+    `Workspace documents and 24-hour query caches are stored in Upstash Redis (audit logs may include IP addresses; ${describePolicy(upstash, now)}). ` +
+    `Notebooks expire 7 days after last activity; use Delete my data to erase Redis session documents and local IndexedDB files immediately.`;
 
-  const standard =
-    `Inference uses Cloudflare Workers AI (${describePolicy(cloudflare, now)}) ` +
-    `and Google Gemini (${describePolicy(gemini, now)}), with optional Jina or Groq fallback.`;
+  const inference =
+    `Primary grounded inference uses Google Gemini (${describePolicy(gemini, now)}), ` +
+    `with automatic fallback to Groq (${describePolicy(groq, now)}) when Gemini hits rate/quota limits or server errors.`;
 
-  const priv =
-    `Inference uses Cloudflare Workers AI (${describePolicy(cloudflare, now)}) ` +
-    `and Groq (${describePolicy(groq, now, "Zero Data Retention enabled")}).`;
-
-  return { all_modes, standard, private: priv };
+  return { all_modes, inference };
 }
 
 /**
@@ -95,7 +91,11 @@ export function auditPrivacyNotices(
   now: Date = new Date()
 ): { valid: boolean; errors: string[] } {
   const errors: string[] = [];
-  const combined = `${notices.all_modes}\n${notices.standard}\n${notices.private}`;
+  const combined = `${notices.all_modes}\n${notices.inference}`;
+
+  if (/\b(qdrant|cloudflare|jina|cohere)\b/i.test(combined)) {
+    errors.push("Privacy notices must not reference removed providers (Qdrant, Cloudflare, Jina, or Cohere).");
+  }
 
   for (const p of cfg.providers) {
     const escaped = p.name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");

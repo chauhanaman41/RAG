@@ -13,7 +13,6 @@ import {
   Plus,
   Settings,
   ShieldCheck,
-  SlidersHorizontal,
   Trash2,
   Unlink,
   UploadCloud,
@@ -21,24 +20,14 @@ import {
 } from "lucide-react";
 import {
   MAX_WORKSPACE_CHARS,
-  TEMPLATES,
-  type ChatTurn,
-  type LabParams,
-  type ModeId,
-  type PresetId,
   type PrivacyNotices,
   type RetrievedSource,
-  type SSEEvent,
-  type TemplateId
+  type SSEEvent
 } from "@inkwell/core";
 import { parseBrowserFile } from "@/lib/file-parser";
-import {
-  clearAllLocalData,
-  saveOriginalFile
-} from "@/lib/idb";
+import { clearAllLocalData, saveOriginalFile } from "@/lib/idb";
 import { INITIAL_QUERY_STATE, queryReducer } from "@/lib/sse-reducer";
 import { AnswerView } from "./AnswerView";
-import { ExpertTools } from "./ExpertTools";
 import { PrivacyBanner } from "./PrivacyBanner";
 import { SourcesPanel } from "./SourcesPanel";
 import { StageDoodles } from "./StageDoodles";
@@ -46,9 +35,12 @@ import { StageDoodles } from "./StageDoodles";
 interface WorkspaceDto {
   id: string;
   name: string;
-  mode: "ask" | "chat";
-  instructions: string;
   doc_ids: string[];
+}
+
+interface WorkspaceStatsDto {
+  doc_count: number;
+  char_count: number;
 }
 
 interface DocDto {
@@ -60,21 +52,17 @@ interface DocDto {
   page_count?: number | null;
   char_count?: number;
   workspace_ids: string[];
-  status?: "indexing" | "ready" | "partial";
+  status?: "ready";
 }
 
 interface ProviderConfigStatus {
   redis?: boolean;
   gemini?: boolean;
   groq?: boolean;
-  llm_standard?: boolean;
-  llm_private?: boolean;
+  has_llm?: boolean;
 }
 
 export function InkwellApp() {
-  const [expertMode, setExpertMode] = useState(false);
-  const [mode, setMode] = useState<ModeId>("standard");
-  const [preset, setPreset] = useState<PresetId>("balanced");
   const [notices, setNotices] = useState<PrivacyNotices | null>(null);
   const [configuredInfo, setConfiguredInfo] = useState<ProviderConfigStatus | null>(null);
   const [bannerOpen, setBannerOpen] = useState(false);
@@ -84,41 +72,32 @@ export function InkwellApp() {
   const [leftOpen, setLeftOpen] = useState(true);
   const [rightOpen, setRightOpen] = useState(true);
   const [mobilePane, setMobilePane] = useState<"notebook" | "sources" | "files">("notebook");
-  const [inspectorTab, setInspectorTab] = useState<"sources" | "timing" | "lab" | "chunks" | "status">("sources");
 
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [confirmDeleteOpen, setConfirmDeleteOpen] = useState(false);
 
   const [workspaces, setWorkspaces] = useState<WorkspaceDto[]>([]);
+  const [workspaceStats, setWorkspaceStats] = useState<Record<string, WorkspaceStatsDto>>({});
   const [activeWsId, setActiveWsId] = useState("default");
   const [documents, setDocuments] = useState<DocDto[]>([]);
   const [pinnedDocIds, setPinnedDocIds] = useState<string[]>([]);
   const [showNewWs, setShowNewWs] = useState(false);
   const [newWsName, setNewWsName] = useState("");
-  const [wsInstructions, setWsInstructions] = useState("");
   const [maxWorkspaceChars, setMaxWorkspaceChars] = useState(MAX_WORKSPACE_CHARS);
   const [notebookError, setNotebookError] = useState("");
 
   const [dragging, setDragging] = useState(false);
   const [showPaste, setShowPaste] = useState(false);
-  const [showAdvancedTpl, setShowAdvancedTpl] = useState(false);
   const [pasteTitle, setPasteTitle] = useState("");
   const [pasteText, setPasteText] = useState("");
-  const [selectedTemplate, setSelectedTemplate] = useState<TemplateId | "auto">("auto");
   const [ingestStatus, setIngestStatus] = useState("");
   const [dedupNotice, setDedupNotice] = useState("");
   const [ingestError, setIngestError] = useState("");
   const [ingesting, setIngesting] = useState(false);
 
   const [question, setQuestion] = useState("");
-  const [chatHistory, setChatHistory] = useState<ChatTurn[]>([]);
-  const [labParams, setLabParams] = useState<LabParams>({});
   const [selectedSource, setSelectedSource] = useState<RetrievedSource | null>(null);
   const [pulsedIndex, setPulsedIndex] = useState<number | null>(null);
-  const [compareResult, setCompareResult] = useState<{
-    a: { label: string; ms: number; calls: number; topScore: number };
-    b: { label: string; ms: number; calls: number; topScore: number };
-  } | null>(null);
 
   const [queryState, dispatch] = useReducer(queryReducer, INITIAL_QUERY_STATE);
   const lastQuestionRef = useRef("");
@@ -136,6 +115,7 @@ export function InkwellApp() {
           evicted?: boolean;
           workspaces?: WorkspaceDto[];
           documents?: DocDto[];
+          workspace_stats?: Record<string, WorkspaceStatsDto>;
           max_workspace_chars?: number;
         };
         if (Array.isArray(nb.documents) && Array.isArray(nb.workspaces)) {
@@ -150,17 +130,14 @@ export function InkwellApp() {
           }
           setWorkspaces(nb.workspaces);
           setDocuments(nb.documents);
+          if (nb.workspace_stats) setWorkspaceStats(nb.workspace_stats);
           if (typeof nb.max_workspace_chars === "number") {
             setMaxWorkspaceChars(nb.max_workspace_chars);
           }
           const cur = nb.workspaces.find((w) => w.id === activeWsId) ?? nb.workspaces[0];
-          if (cur) {
-            setActiveWsId(cur.id);
-            setWsInstructions(cur.instructions);
-          }
+          if (cur) setActiveWsId(cur.id);
         }
       } else {
-        // One source of truth: never overwrite existing workspace docs with [] on server failure
         setNotebookError(`Failed to sync workspace from server (HTTP ${nbRes.status}).`);
       }
 
@@ -177,7 +154,6 @@ export function InkwellApp() {
         }
       }
     } catch {
-      // Preserve current client state when network fails
       setNotebookError("Network error loading workspace; keeping current state.");
     }
   }, [activeWsId]);
@@ -186,9 +162,13 @@ export function InkwellApp() {
     void refreshNotebook();
   }, [refreshNotebook]);
 
-  const activeWs = workspaces.find((w) => w.id === activeWsId) ?? workspaces[0];
   const wsDocs = documents.filter((d) => d.workspace_ids.includes(activeWsId));
-  const wsCharsUsed = wsDocs.reduce((sum, d) => sum + (d.char_count ?? 0), 0);
+  const serverWsStats = workspaceStats[activeWsId];
+  const wsDocCount = serverWsStats ? serverWsStats.doc_count : wsDocs.length;
+  const wsCharsUsed = serverWsStats
+    ? serverWsStats.char_count
+    : wsDocs.reduce((sum, d) => sum + (d.char_count ?? 0), 0);
+  const meterPct = Math.min(100, Math.round((wsCharsUsed / Math.max(1, maxWorkspaceChars)) * 100));
 
   const ingestUnifiedDocument = async (params: {
     title: string;
@@ -309,47 +289,13 @@ export function InkwellApp() {
     }
   };
 
-  const runEnrichSummaries = async () => {
-    let cursor: number | null = 0;
-    while (cursor !== null) {
-      const res = await fetch("/api/enrich", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          workspace: activeWsId,
-          kind: "summary",
-          mode,
-          cursor,
-          batch_size: 5
-        })
-      });
-      if (!res.ok || !res.body) break;
-      const text = await res.text();
-      let next: number | null = null;
-      for (const line of text.split("\n")) {
-        if (!line.trim()) continue;
-        const ev = JSON.parse(line) as { type: string; next_cursor?: number | null };
-        if (ev.type === "done") next = ev.next_cursor ?? null;
-      }
-      cursor = next;
-    }
-  };
-
-  const streamQuery = async (
-    qText: string,
-    overridePreset?: PresetId
-  ): Promise<{ ms: number; calls: number; topScore: number }> => {
+  const streamQuery = async (qText: string) => {
     const trimmed = qText.trim();
-    if (!trimmed) return { ms: 0, calls: 0, topScore: 0 };
+    if (!trimmed) return;
     lastQuestionRef.current = trimmed;
     setSelectedSource(null);
     setPulsedIndex(null);
     dispatch({ type: "reset" });
-
-    const activePreset = overridePreset ?? preset;
-    if (activePreset === "overview" && mode === "standard") {
-      await runEnrichSummaries();
-    }
 
     const res = await fetch("/api/query", {
       method: "POST",
@@ -357,12 +303,7 @@ export function InkwellApp() {
       body: JSON.stringify({
         q: trimmed,
         workspace: activeWsId,
-        thread: "ask",
-        history: [],
-        preset: activePreset,
-        pinned_doc_ids: pinnedDocIds,
-        params: labParams,
-        mode
+        pinned_doc_ids: pinnedDocIds
       })
     });
 
@@ -377,16 +318,12 @@ export function InkwellApp() {
           retryable: true
         }
       });
-      return { ms: 0, calls: 0, topScore: 0 };
+      return;
     }
 
     const reader = res.body.getReader();
     const decoder = new TextDecoder();
     let buffer = "";
-    let fullAnswer = "";
-    let doneCalls = 0;
-    let doneMs = 0;
-    let topScore = 0;
 
     while (true) {
       const { value, done } = await reader.read();
@@ -398,24 +335,16 @@ export function InkwellApp() {
         const line = frame.split("\n").find((l) => l.startsWith("data:"));
         if (!line) continue;
         const ev = JSON.parse(line.slice(5).trim()) as SSEEvent;
-        if (ev.type === "answer.delta") fullAnswer += ev.delta;
-        if (ev.type === "sources" && ev.sources[0]) topScore = ev.sources[0].score;
-        if (ev.type === "done") {
-          doneCalls = ev.llm_calls_used;
-          doneMs = ev.total_ms;
-        }
         dispatch({ type: "sse", event: ev });
       }
     }
 
     dispatch({ type: "finish" });
-    return { ms: doneMs, calls: doneCalls, topScore };
   };
 
   const handleDeleteAll = async () => {
     await fetch("/api/notebook", { method: "DELETE" });
     await clearAllLocalData();
-    setChatHistory([]);
     setPinnedDocIds([]);
     setIngestStatus("");
     setDedupNotice("");
@@ -434,7 +363,7 @@ export function InkwellApp() {
     const res = await fetch("/api/workspaces", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ name: newWsName.trim(), mode: "ask" })
+      body: JSON.stringify({ name: newWsName.trim() })
     });
     if (res.ok) {
       const { workspace } = (await res.json()) as { workspace: WorkspaceDto };
@@ -447,16 +376,13 @@ export function InkwellApp() {
 
   const handleSelectCitation = (src: RetrievedSource) => {
     setRightOpen(true);
-    setInspectorTab("sources");
     setMobilePane("sources");
     setSelectedSource(src);
     setPulsedIndex(src.index);
   };
 
   const desktopGridCols = `${leftOpen ? "280px" : "0px"} minmax(0, 1fr) ${rightOpen ? "400px" : "0px"}`;
-  const activeModeConfigured =
-    configuredInfo === null ||
-    (mode === "standard" ? configuredInfo.llm_standard !== false : configuredInfo.llm_private !== false);
+  const hasServerLlm = configuredInfo === null || configuredInfo.has_llm !== false;
 
   return (
     <div className="shell-root">
@@ -473,7 +399,7 @@ export function InkwellApp() {
             {leftOpen ? <PanelLeftClose size={17} aria-hidden="true" /> : <PanelLeftOpen size={17} aria-hidden="true" />}
           </button>
           <h1 className="brand-title">Inkwell</h1>
-          <span className="cost-badge" title="Actual recurring hosting & inference cost">$0.00</span>
+          <span className="cost-badge" title="Free-tier runtime ($0.00)">$0.00</span>
           <button
             type="button"
             className="btn"
@@ -486,52 +412,6 @@ export function InkwellApp() {
         </div>
 
         <div className="pill-row">
-          <div className="segmented" role="group" aria-label="Inference mode">
-            <button
-              type="button"
-              className="seg-btn"
-              onClick={() => setMode("standard")}
-              aria-pressed={mode === "standard"}
-              title="Uses Google Gemini Flash with Groq fallback; enables Overview summaries"
-            >
-              Standard (Gemini)
-            </button>
-            <button
-              type="button"
-              className="seg-btn"
-              onClick={() => setMode("private")}
-              aria-pressed={mode === "private"}
-              title="Uses Groq with Zero Data Retention enabled and Cloudflare fallback"
-            >
-              Private (Groq ZDR)
-            </button>
-          </div>
-
-          <div className="segmented" role="group" aria-label="Interface complexity">
-            <button
-              type="button"
-              className="seg-btn"
-              onClick={() => {
-                setExpertMode(false);
-                if (inspectorTab !== "sources") setInspectorTab("sources");
-              }}
-              aria-pressed={!expertMode}
-            >
-              Simple
-            </button>
-            <button
-              type="button"
-              className="seg-btn"
-              onClick={() => {
-                setExpertMode(true);
-                setRightOpen(true);
-              }}
-              aria-pressed={expertMode}
-            >
-              Expert
-            </button>
-          </div>
-
           <button
             type="button"
             className="btn-icon"
@@ -546,8 +426,8 @@ export function InkwellApp() {
             type="button"
             className="btn-icon"
             onClick={() => setRightOpen((v) => !v)}
-            aria-label={rightOpen ? "Collapse inspector drawer" : "Expand inspector drawer"}
-            title={rightOpen ? "Collapse inspector" : "Expand inspector"}
+            aria-label={rightOpen ? "Collapse sources drawer" : "Expand sources drawer"}
+            title={rightOpen ? "Collapse sources" : "Expand sources"}
           >
             {rightOpen ? <PanelRightClose size={17} aria-hidden="true" /> : <PanelRightOpen size={17} aria-hidden="true" />}
           </button>
@@ -579,7 +459,7 @@ export function InkwellApp() {
             aria-pressed={mobilePane === "files"}
             onClick={() => setMobilePane("files")}
           >
-            Files ({wsDocs.length})
+            Files ({wsDocCount})
           </button>
         </div>
       </nav>
@@ -590,7 +470,7 @@ export function InkwellApp() {
         className="workspace-panes"
         style={{ gridTemplateColumns: desktopGridCols }}
       >
-        {/* Left Sidebar: Workspaces, Dropzone & Active Docs */}
+        {/* Left Sidebar: Workspaces, Upload & Document List */}
         <aside
           aria-label="Workspaces and sources"
           className={`pane-left ${mobilePane !== "files" ? "pane-hidden-mobile" : ""}`}
@@ -625,11 +505,7 @@ export function InkwellApp() {
                     borderColor: ws.id === activeWsId ? "var(--accent)" : undefined,
                     background: ws.id === activeWsId ? "var(--accent-soft)" : undefined
                   }}
-                  onClick={() => {
-                    setActiveWsId(ws.id);
-                    setWsInstructions(ws.instructions);
-                    setChatHistory([]);
-                  }}
+                  onClick={() => setActiveWsId(ws.id)}
                 >
                   {ws.name}
                 </button>
@@ -650,94 +526,6 @@ export function InkwellApp() {
                 <button type="button" className="btn" style={{ minHeight: 38 }} onClick={() => void handleCreateWorkspace()}>
                   Save
                 </button>
-              </div>
-            )}
-
-            {activeWs && (
-              <div style={{ display: "grid", gap: 6 }}>
-                <div className="segmented" role="group" aria-label="Workspace thread mode" style={{ width: "100%", display: "grid", gridTemplateColumns: "1fr 1fr" }}>
-                  <button
-                    type="button"
-                    className="seg-btn"
-                    aria-pressed={activeWs.mode === "ask"}
-                    onClick={async () => {
-                      await fetch("/api/workspaces", {
-                        method: "PATCH",
-                        headers: { "Content-Type": "application/json" },
-                        body: JSON.stringify({ action: "update", workspace_id: activeWs.id, mode: "ask" })
-                      });
-                      setChatHistory([]);
-                      await refreshNotebook();
-                    }}
-                  >
-                    Ask (1-turn)
-                  </button>
-                  <button
-                    type="button"
-                    className="seg-btn"
-                    aria-pressed={activeWs.mode === "chat"}
-                    onClick={async () => {
-                      await fetch("/api/workspaces", {
-                        method: "PATCH",
-                        headers: { "Content-Type": "application/json" },
-                        body: JSON.stringify({ action: "update", workspace_id: activeWs.id, mode: "chat" })
-                      });
-                      await refreshNotebook();
-                    }}
-                  >
-                    Chat (4-turn)
-                  </button>
-                </div>
-
-                <div className="muted" style={{ fontSize: "0.75rem", display: "flex", justifyContent: "space-between", alignItems: "center", gap: 6 }}>
-                  <span>
-                    {activeWs.mode === "chat"
-                      ? `4-turn memory active (${Math.floor(chatHistory.length / 2)}/4 turns)`
-                      : "Single-turn: questions run independently"}
-                  </span>
-                  {activeWs.mode === "chat" && chatHistory.length > 0 && (
-                    <button
-                      type="button"
-                      className="btn"
-                      style={{ minHeight: 28, padding: "2px 8px", fontSize: "0.72rem" }}
-                      onClick={() => setChatHistory([])}
-                    >
-                      Clear
-                    </button>
-                  )}
-                </div>
-
-                {expertMode && (
-                  <div style={{ display: "grid", gap: 6, marginTop: 4 }}>
-                    <textarea
-                      rows={2}
-                      maxLength={500}
-                      className="field"
-                      placeholder="Workspace system guidance (<=500 chars)..."
-                      aria-label="Workspace instructions"
-                      value={wsInstructions}
-                      onChange={(e) => setWsInstructions(e.target.value)}
-                    />
-                    <button
-                      type="button"
-                      className="btn"
-                      onClick={async () => {
-                        await fetch("/api/workspaces", {
-                          method: "PATCH",
-                          headers: { "Content-Type": "application/json" },
-                          body: JSON.stringify({
-                            action: "update",
-                            workspace_id: activeWs.id,
-                            instructions: wsInstructions
-                          })
-                        });
-                        await refreshNotebook();
-                      }}
-                    >
-                      Save Instructions
-                    </button>
-                  </div>
-                )}
               </div>
             )}
           </section>
@@ -783,43 +571,13 @@ export function InkwellApp() {
               <button
                 type="button"
                 className="btn"
-                style={{ flex: 1, fontSize: "0.8rem" }}
+                style={{ width: "100%", fontSize: "0.8rem" }}
                 onClick={() => setShowPaste((v) => !v)}
                 aria-expanded={showPaste}
               >
                 {showPaste ? "Hide paste notes" : "Paste text / notes"}
               </button>
-              <button
-                type="button"
-                className="btn"
-                style={{ fontSize: "0.8rem" }}
-                onClick={() => setShowAdvancedTpl((v) => !v)}
-                aria-expanded={showAdvancedTpl}
-                title="Select chunking template"
-              >
-                <SlidersHorizontal size={14} aria-hidden="true" />
-                <span>
-                  {selectedTemplate === "auto" ? "Auto" : TEMPLATES[selectedTemplate].label}
-                </span>
-              </button>
             </div>
-
-            {(showAdvancedTpl || expertMode) && (
-              <label style={{ display: "block", marginTop: 8 }}>
-                <span className="muted" style={{ fontSize: "0.78rem" }}>Chunking Template</span>
-                <select
-                  className="field"
-                  style={{ marginTop: 4 }}
-                  value={selectedTemplate}
-                  onChange={(e) => setSelectedTemplate(e.target.value as TemplateId | "auto")}
-                >
-                  <option value="auto">Auto-detect</option>
-                  {Object.values(TEMPLATES).map((t) => (
-                    <option key={t.id} value={t.id}>{t.label}</option>
-                  ))}
-                </select>
-              </label>
-            )}
 
             {showPaste && (
               <div style={{ display: "grid", gap: 8, marginTop: 10 }}>
@@ -834,7 +592,7 @@ export function InkwellApp() {
                 <textarea
                   rows={4}
                   className="field"
-                  placeholder="Paste text, email thread, contract, notes..."
+                  placeholder="Paste text, notes, or markdown..."
                   aria-label="Paste text to index"
                   value={pasteText}
                   onChange={(e) => setPasteText(e.target.value)}
@@ -851,7 +609,7 @@ export function InkwellApp() {
                     })
                   }
                 >
-                  {ingesting ? "Saving..." : "Index Pasted Text"}
+                  {ingesting ? "Saving..." : "Save Pasted Text"}
                 </button>
               </div>
             )}
@@ -885,7 +643,11 @@ export function InkwellApp() {
             )}
 
             {ingestError && (
-              <div className="banner banner-error" role="alert" style={{ marginTop: 8, fontSize: "0.82rem", display: "flex", justifyContent: "space-between", alignItems: "flex-start", gap: 6 }}>
+              <div
+                className="banner banner-error"
+                role="alert"
+                style={{ marginTop: 8, fontSize: "0.82rem", display: "flex", justifyContent: "space-between", alignItems: "flex-start", gap: 6 }}
+              >
                 <div style={{ display: "flex", gap: 6, alignItems: "flex-start" }}>
                   <AlertCircle size={16} aria-hidden="true" style={{ flexShrink: 0, marginTop: 2 }} />
                   <span>{ingestError}</span>
@@ -903,15 +665,40 @@ export function InkwellApp() {
             )}
           </section>
 
-          {/* Active Documents List (Single source of truth: server workspace) */}
+          {/* Active Documents List & Workspace Char Meter */}
           <section>
-            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "baseline", marginBottom: 8, gap: 6 }}>
+            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "baseline", marginBottom: 4, gap: 6 }}>
               <h2 style={{ margin: 0, fontSize: "0.9rem" }}>
-                Workspace Docs ({wsDocs.length})
+                Workspace Docs ({wsDocCount})
               </h2>
               <span className="muted mono" style={{ fontSize: "0.72rem" }}>
                 {wsCharsUsed.toLocaleString()} / {maxWorkspaceChars.toLocaleString()} ch
               </span>
+            </div>
+
+            <div
+              role="progressbar"
+              aria-label="Workspace character capacity"
+              aria-valuenow={wsCharsUsed}
+              aria-valuemin={0}
+              aria-valuemax={maxWorkspaceChars}
+              style={{
+                height: 6,
+                background: "var(--surface-alt)",
+                borderRadius: 999,
+                overflow: "hidden",
+                marginBottom: 10,
+                border: "1px solid var(--border)"
+              }}
+            >
+              <div
+                style={{
+                  width: `${meterPct}%`,
+                  height: "100%",
+                  background: meterPct > 90 ? "var(--amber)" : "var(--accent)",
+                  transition: "width 150ms ease"
+                }}
+              />
             </div>
 
             {wsDocs.length === 0 ? (
@@ -1027,7 +814,7 @@ export function InkwellApp() {
                           await refreshNotebook();
                         }}
                       >
-                        <Plus size={12} aria-hidden="true" /> {d.doc_title}
+                        <Plus size={12} aria-hidden="true" /> {d.title || d.doc_title}
                       </button>
                     ))}
                 </div>
@@ -1036,7 +823,7 @@ export function InkwellApp() {
           </section>
         </aside>
 
-        {/* Center Canvas: Composer + Collapsible Progress + Answer */}
+        {/* Center Canvas: Single Question Box + Answer + Visual */}
         <section
           aria-label="Ask a question and view answer"
           className={`pane-center ${mobilePane !== "notebook" ? "pane-hidden-mobile" : ""}`}
@@ -1071,9 +858,9 @@ export function InkwellApp() {
             </div>
           )}
 
-          {!activeModeConfigured && (
+          {!hasServerLlm && (
             <div className="banner banner-warn" role="status">
-              <strong>LLM API keys not set on server:</strong> Add <code>GEMINI_API_KEY</code> or <code>GROQ_API_KEY</code> in deployment Environment Variables to enable generated answers. Until then, queries return ranked source passages.
+              <strong>LLM API keys not set on server:</strong> Add <code>GEMINI_API_KEY</code> or <code>GROQ_API_KEY</code> in Environment Variables to enable answers.
             </div>
           )}
 
@@ -1095,7 +882,7 @@ export function InkwellApp() {
                   maxLength={1000}
                   className="field"
                   style={{ flex: "1 1 220px" }}
-                  placeholder="Ask a question across your workspace sources..."
+                  placeholder="Ask a question across your workspace documents..."
                   value={question}
                   onChange={(e) => setQuestion(e.target.value)}
                 />
@@ -1106,30 +893,6 @@ export function InkwellApp() {
                 >
                   {queryState.running ? "Thinking..." : "Ask"}
                 </button>
-              </div>
-
-              <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: 8 }}>
-                <div className="segmented" role="group" aria-label="Retrieval preset">
-                  {(["fast", "balanced", "thorough", "overview"] as PresetId[]).map((p) => (
-                    <button
-                      key={p}
-                      type="button"
-                      className="seg-btn"
-                      onClick={() => setPreset(p)}
-                      aria-pressed={preset === p}
-                    >
-                      {p.charAt(0).toUpperCase() + p.slice(1)}
-                    </button>
-                  ))}
-                </div>
-
-                <span className="muted" style={{ fontSize: "0.78rem" }}>
-                  {mode === "private"
-                    ? "Private: Groq ZDR (no Gemini/Jina/Cohere)"
-                    : "Standard: Gemini Flash + hybrid rerank"}
-                  {" · "}
-                  {activeWs?.mode === "chat" ? "Chat (4-turn)" : "Ask (1-turn)"}
-                </span>
               </div>
             </form>
 
@@ -1143,10 +906,6 @@ export function InkwellApp() {
 
           <AnswerView
             state={queryState}
-            onFollowUp={(fu) => {
-              setQuestion(fu);
-              void streamQuery(fu);
-            }}
             onRetry={() => {
               if (lastQuestionRef.current) void streamQuery(lastQuestionRef.current);
             }}
@@ -1154,98 +913,24 @@ export function InkwellApp() {
           />
         </section>
 
-        {/* Right Inspector Drawer: Sources + Expert Tabs */}
+        {/* Right Drawer: Verified Citations */}
         <aside
           aria-label="Source and inspection drawer"
           className={`pane-right ${mobilePane !== "sources" ? "pane-hidden-mobile" : ""}`}
           style={!rightOpen ? { display: "none" } : undefined}
         >
-          {expertMode && (
-            <div className="segmented" role="tablist" aria-label="Inspector tabs" style={{ flexWrap: "wrap" }}>
-              <button
-                type="button"
-                role="tab"
-                aria-selected={inspectorTab === "sources"}
-                className="seg-btn"
-                onClick={() => setInspectorTab("sources")}
-              >
-                Sources ({queryState.sources.length})
-              </button>
-              <button
-                type="button"
-                role="tab"
-                aria-selected={inspectorTab === "timing"}
-                className="seg-btn"
-                onClick={() => setInspectorTab("timing")}
-              >
-                Timing
-              </button>
-              <button
-                type="button"
-                role="tab"
-                aria-selected={inspectorTab === "lab"}
-                className="seg-btn"
-                onClick={() => setInspectorTab("lab")}
-              >
-                Lab
-              </button>
-              <button
-                type="button"
-                role="tab"
-                aria-selected={inspectorTab === "chunks"}
-                className="seg-btn"
-                onClick={() => setInspectorTab("chunks")}
-              >
-                Chunks
-              </button>
-              <button
-                type="button"
-                role="tab"
-                aria-selected={inspectorTab === "status"}
-                className="seg-btn"
-                onClick={() => setInspectorTab("status")}
-              >
-                Status
-              </button>
-            </div>
-          )}
-
-          {(!expertMode || inspectorTab === "sources") ? (
-            <SourcesPanel
-              sources={queryState.sources}
-              unreranked={queryState.unreranked}
-              selectedSource={selectedSource}
-              pulsedIndex={pulsedIndex}
-              onSelectSource={(s) => setSelectedSource(s)}
-            />
-          ) : (
-            <ExpertTools
-              workspaceId={activeWsId}
-              queryState={queryState}
-              labParams={labParams}
-              onChangeLab={setLabParams}
-              compareResult={compareResult}
-              activeTab={inspectorTab}
-              onRunCompare={async (a, b) => {
-                const qText = question.trim() || lastQuestionRef.current;
-                if (!qText) return;
-                const resA = await streamQuery(qText, a);
-                const resB = await streamQuery(qText, b);
-                setCompareResult({
-                  a: { label: a, ...resA },
-                  b: { label: b, ...resB }
-                });
-              }}
-              onChunksChanged={refreshNotebook}
-            />
-          )}
+          <SourcesPanel
+            sources={queryState.sources}
+            selectedSource={selectedSource}
+            pulsedIndex={pulsedIndex}
+            onSelectSource={(s) => setSelectedSource(s)}
+          />
         </aside>
       </main>
 
       {/* CI-Gated Privacy Modal */}
       <PrivacyBanner
         notices={notices}
-        mode={mode}
         open={bannerOpen}
         onDismiss={() => {
           setBannerOpen(false);
@@ -1255,7 +940,7 @@ export function InkwellApp() {
         }}
       />
 
-      {/* Settings & Data Management Modal (HCI Error Prevention for Delete my data) */}
+      {/* Settings & Data Management Modal */}
       {settingsOpen && (
         <div
           className="modal-backdrop"
@@ -1275,7 +960,7 @@ export function InkwellApp() {
 
             <div style={{ marginTop: 12, display: "grid", gap: 12 }}>
               <div className="info-box">
-                Notebooks expire automatically 7 days after last activity. Use <strong>Delete my data</strong> to immediately clear all Qdrant vectors, Redis session metadata, and local IndexedDB files.
+                Notebooks expire automatically 7 days after last activity. Use <strong>Delete my data</strong> to immediately clear all Upstash Redis session documents, cached answers, and local IndexedDB files.
               </div>
 
               {!confirmDeleteOpen ? (
