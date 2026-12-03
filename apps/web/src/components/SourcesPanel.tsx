@@ -1,7 +1,7 @@
 "use client";
 
 import { useEffect, useRef, useState } from "react";
-import { FileText } from "lucide-react";
+import { ChevronDown, ChevronUp, Eye, EyeOff, FileText } from "lucide-react";
 import type { RetrievedSource } from "@inkwell/core";
 import { getOriginalFile } from "@/lib/idb";
 
@@ -17,19 +17,14 @@ function buildSmartExcerpt(source: RetrievedSource, expanded: boolean) {
     };
   }
 
-  // Center a ~260-char snippet window around the best-matching sentence span
   const winStart = Math.max(0, source.highlight_start - 60);
   const winEnd = Math.min(text.length, Math.max(source.highlight_end + 80, winStart + 260));
-  const sliceBefore = text.slice(winStart, source.highlight_start);
-  const sliceMatch = text.slice(source.highlight_start, Math.min(winEnd, source.highlight_end));
-  const sliceAfter = text.slice(Math.min(winEnd, source.highlight_end), winEnd);
-
   return {
     prefixEllipsis: winStart > 0,
     suffixEllipsis: winEnd < text.length,
-    before: sliceBefore,
-    match: sliceMatch,
-    after: sliceAfter
+    before: text.slice(winStart, source.highlight_start),
+    match: text.slice(source.highlight_start, Math.min(winEnd, source.highlight_end)),
+    after: text.slice(Math.min(winEnd, source.highlight_end), winEnd)
   };
 }
 
@@ -121,13 +116,16 @@ export function SourcesPanel({
             const isExpanded = expandedChunks.has(s.chunk_id);
             const excerpt = buildSmartExcerpt(s, isExpanded);
             const isNeighbor = s.match_type === "neighbor";
+            const isSelected = selectedSource?.chunk_id === s.chunk_id;
             const badgeText = isNeighbor
               ? s.expanded_from
                 ? `Expanded from [${s.expanded_from}]`
                 : "Context neighbor"
               : s.rerank_score !== null
                 ? `Match ${(s.rerank_score * 100).toFixed(0)}%`
-                : s.why ?? "Retrieved";
+                : s.why && s.why !== "retrieved"
+                  ? s.why
+                  : "Matched";
 
             return (
               <li
@@ -139,19 +137,19 @@ export function SourcesPanel({
                 className={`card ${pulsedIndex === s.index ? "source-pulse" : ""}`}
                 style={{
                   padding: 12,
-                  background: selectedSource?.chunk_id === s.chunk_id ? "var(--accent-soft)" : "var(--surface)"
+                  background: isSelected ? "var(--accent-soft)" : "var(--surface)"
                 }}
               >
                 <div style={{ display: "flex", justifyContent: "space-between", alignItems: "flex-start", gap: 8 }}>
                   <div style={{ minWidth: 0 }}>
                     <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
                       <span className="badge mono">[{s.index}]</span>
-                      <FileText size={14} aria-hidden="true" style={{ color: "var(--ink-muted)" }} />
-                      <strong style={{ fontSize: "0.88rem" }}>{s.doc_title}</strong>
+                      <FileText size={14} aria-hidden="true" style={{ color: "var(--ink-muted)", flexShrink: 0 }} />
+                      <strong style={{ fontSize: "0.86rem", wordBreak: "break-word" }}>{s.doc_title}</strong>
                       {s.page && <span className="muted">p. {s.page}</span>}
                     </div>
                     {s.heading_path.length > 0 && (
-                      <div className="muted" style={{ fontSize: "0.78rem", marginTop: 2 }}>
+                      <div className="muted" style={{ fontSize: "0.76rem", marginTop: 2 }}>
                         {s.heading_path.join(" / ")}
                       </div>
                     )}
@@ -162,7 +160,7 @@ export function SourcesPanel({
                   </span>
                 </div>
 
-                <p style={{ margin: "8px 0 0", fontSize: "0.86rem", color: "var(--ink-secondary)", lineHeight: 1.5 }}>
+                <p style={{ margin: "8px 0 0", fontSize: "0.85rem", color: "var(--ink-secondary)", lineHeight: 1.5 }}>
                   {excerpt.prefixEllipsis ? "…" : ""}
                   {excerpt.before}
                   {excerpt.match && <mark className="highlight-span">{excerpt.match}</mark>}
@@ -185,16 +183,18 @@ export function SourcesPanel({
                         })
                       }
                     >
-                      {isExpanded ? "Show snippet" : "Show full chunk"}
+                      {isExpanded ? <ChevronUp size={13} aria-hidden="true" /> : <ChevronDown size={13} aria-hidden="true" />}
+                      <span>{isExpanded ? "Show snippet" : "Show full chunk"}</span>
                     </button>
                   )}
                   <button
                     type="button"
                     className="btn"
                     style={{ minHeight: 36, padding: "4px 10px", fontSize: "0.78rem" }}
-                    onClick={() => onSelectSource(selectedSource?.chunk_id === s.chunk_id ? null : s)}
+                    onClick={() => onSelectSource(isSelected ? null : s)}
                   >
-                    {selectedSource?.chunk_id === s.chunk_id ? "Hide inspect" : "Inspect"}
+                    {isSelected ? <EyeOff size={13} aria-hidden="true" /> : <Eye size={13} aria-hidden="true" />}
+                    <span>{isSelected ? "Hide inspect" : "Inspect"}</span>
                   </button>
                 </div>
               </li>

@@ -15,6 +15,17 @@ export async function parseBrowserFile(file: File): Promise<ParsedFileResult> {
     pdfjs.GlobalWorkerOptions.workerSrc = "/pdf.worker.min.mjs";
     const bytes = new Uint8Array(await file.arrayBuffer());
     const doc = await pdfjs.getDocument({ data: bytes, isEvalSupported: false }).promise;
+    const meta = await doc.getMetadata().catch(() => null);
+    const pdfMetaTitle =
+      meta && typeof (meta.info as Record<string, unknown> | undefined)?.Title === "string"
+        ? String((meta.info as Record<string, unknown>).Title).trim()
+        : "";
+    const looksOpaqueFilename = /^[-_a-zA-Z0-9]{10,}\.pdf$/i.test(name) && !name.includes(" ");
+    const displayTitle =
+      looksOpaqueFilename && pdfMetaTitle && !/^untitled$/i.test(pdfMetaTitle)
+        ? pdfMetaTitle
+        : name;
+
     const blocks: ParsedBlock[] = [];
     const pageTexts: string[] = [];
 
@@ -59,7 +70,7 @@ export async function parseBrowserFile(file: File): Promise<ParsedFileResult> {
     }
 
     return {
-      title: name,
+      title: displayTitle,
       text: pageTexts.join("\n\n"),
       blocks
     };

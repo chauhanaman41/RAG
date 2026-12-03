@@ -2,8 +2,7 @@
 
 import { useCallback, useEffect, useReducer, useRef, useState } from "react";
 import {
-  ChevronDown,
-  ChevronRight,
+  AlertCircle,
   FileText,
   PanelLeftClose,
   PanelLeftOpen,
@@ -11,11 +10,14 @@ import {
   PanelRightOpen,
   Pin,
   Plus,
+  RotateCw,
   Settings,
   ShieldCheck,
+  SlidersHorizontal,
   Trash2,
   Unlink,
-  UploadCloud
+  UploadCloud,
+  X
 } from "lucide-react";
 import {
   TEMPLATES,
@@ -31,10 +33,13 @@ import {
 import { parseBrowserFile } from "@/lib/file-parser";
 import {
   clearAllLocalData,
+  clearAllPendingBatches,
+  clearPendingBatchesForDoc,
   listPendingBatches,
   queuePendingBatch,
   removePendingBatch,
-  saveOriginalFile
+  saveOriginalFile,
+  type PendingBatchRecord
 } from "@/lib/idb";
 import { INITIAL_QUERY_STATE, queryReducer } from "@/lib/sse-reducer";
 import {
@@ -65,6 +70,11 @@ interface DocDto {
   total_tokens: number;
   workspace_ids: string[];
   status?: "indexing" | "ready" | "partial";
+}
+
+interface ProviderConfigStatus {
+  llm_standard?: boolean;
+  llm_private?: boolean;
 }
 
 async function runChunkWorker(req: WorkerChunkRequest): Promise<WorkerChunkResponse> {
@@ -100,8 +110,10 @@ export function InkwellApp() {
   const [mode, setMode] = useState<ModeId>("standard");
   const [preset, setPreset] = useState<PresetId>("balanced");
   const [notices, setNotices] = useState<PrivacyNotices | null>(null);
+  const [configuredInfo, setConfiguredInfo] = useState<ProviderConfigStatus | null>(null);
   const [bannerOpen, setBannerOpen] = useState(false);
   const [evictedBanner, setEvictedBanner] = useState(false);
+  const hasCheckedEvictionRef = useRef(false);
 
   const [leftOpen, setLeftOpen] = useState(true);
   const [rightOpen, setRightOpen] = useState(true);
@@ -118,7 +130,7 @@ export function InkwellApp() {
   const [showNewWs, setShowNewWs] = useState(false);
   const [newWsName, setNewWsName] = useState("");
   const [wsInstructions, setWsInstructions] = useState("");
-  const [pendingCount, setPendingCount] = useState(0);
+  const [pendingBatches, setPendingBatches] = useState<PendingBatchRecord[]>([]);
 
   const [dragging, setDragging] = useState(false);
   const [showPaste, setShowPaste] = useState(false);
@@ -127,6 +139,7 @@ export function InkwellApp() {
   const [pasteText, setPasteText] = useState("");
   const [selectedTemplate, setSelectedTemplate] = useState<TemplateId | "auto">("auto");
   const [ingestStatus, setIngestStatus] = useState("");
+  const [ingestError, setIngestError] = useState("");
   const [ingesting, setIngesting] = useState(false);
   const [optimisticDoc, setOptimisticDoc] = useState<{
     doc_id: string;
@@ -148,20 +161,44 @@ export function InkwellApp() {
   const lastQuestionRef = useRef("");
   const fileInputRef = useRef<HTMLInputElement | null>(null);
 
+  const syncPendingState = useCallback(async (serverDocs: DocDto[]) => {
+    const rawPending = await listPendingBatches();
+    const readyIds = new Set(
+      serverDocs.filter((d) => (d.status ?? "ready") === "ready").map((d) => d.doc_id)
+    );
+    const staleCutoff = Date.now() - 12 * 3600 * 1000;
+    const activePending: PendingBatchRecord[] = [];
+    for (const rec of rawPending) {
+      if (readyIds.has(rec.doc_id) || (rec.created_at && rec.created_at < staleCutoff)) {
+        await removePendingBatch(rec.doc_id, rec.batch.batch_index);
+      } else {
+        activePending.push(rec);
+      }
+    }
+    setPendingBatches(activePending);
+  }, []);
+
   const refreshNotebook = useCallback(async () => {
-    const [nbRes, provRes, pending] = await Promise.all([
-      fetch("/api/notebook"),
-      fetch("/api/providers"),
-      listPendingBatches()
+    const [nbRes, provRes] = await Promise.all([
+      fetch("/api/notebook", { cache: "no-store" }),
+      fetch("/api/providers", { cache: "no-store" })
     ]);
-    setPendingCount(pending.length);
+    let loadedDocs: DocDto[] = [];
     if (nbRes.ok) {
       const nb = (await nbRes.json()) as {
         evicted: boolean;
         workspaces: WorkspaceDto[];
         documents: DocDto[];
       };
-      setEvictedBanner(nb.evicted);
+      loadedDocs = nb.documents;
+      if (!hasCheckedEvictionRef.current) {
+        hasCheckedEvictionRef.current = true;
+        if (nb.evicted && nb.documents.length === 0) {
+          setEvictedBanner(true);
+        }
+      } else if (nb.documents.length > 0) {
+        setEvictedBanner(false);
+      }
       setWorkspaces(nb.workspaces);
       setDocuments(nb.documents);
       const cur = nb.workspaces.find((w) => w.id === activeWsId) ?? nb.workspaces[0];
@@ -170,15 +207,21 @@ export function InkwellApp() {
         setWsInstructions(cur.instructions);
       }
     }
+    await syncPendingState(loadedDocs);
+
     if (provRes.ok) {
-      const prov = (await provRes.json()) as { privacy_notices: PrivacyNotices };
+      const prov = (await provRes.json()) as {
+        privacy_notices: PrivacyNotices;
+        configured?: ProviderConfigStatus;
+      };
       setNotices(prov.privacy_notices);
+      if (prov.configured) setConfiguredInfo(prov.configured);
       if (typeof window !== "undefined") {
         const ack = window.localStorage.getItem("inkwell_privacy_ack_v1");
         if (!ack) setBannerOpen(true);
       }
     }
-  }, [activeWsId]);
+  }, [activeWsId, syncPendingState]);
 
   useEffect(() => {
     void refreshNotebook();
@@ -229,7 +272,6 @@ export function InkwellApp() {
       if (batchErr) throw new Error(batchErr);
       await removePendingBatch(batch.doc_id, batch.batch_index);
 
-      // Sync sidebar state immediately after batch 0 so docs never appear missing mid-ingest
       if (i === 0) {
         await refreshNotebook();
       }
@@ -244,10 +286,12 @@ export function InkwellApp() {
   ) => {
     if (!text.trim()) return;
     setIngesting(true);
+    setIngestError("");
+    setEvictedBanner(false);
     setIngestStatus("Chunking in Web Worker...");
     const docId = `doc_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`;
     const resolvedTitle = title || "Pasted Note";
-    setOptimisticDoc({ doc_id: docId, doc_title: resolvedTitle, progressLabel: "Preparing..." });
+    setOptimisticDoc({ doc_id: docId, doc_title: resolvedTitle, progressLabel: "Chunking..." });
 
     try {
       if (originalFile) {
@@ -273,9 +317,15 @@ export function InkwellApp() {
 
       if (workerOut.error) throw new Error(workerOut.error);
       await sendBatchesToServer(workerOut.batches, resolvedTitle);
+      await clearPendingBatchesForDoc(docId);
+
+      // Update local state immediately to 'ready' before server refresh completes
+      setDocuments((prev) =>
+        prev.map((d) => (d.doc_id === docId ? { ...d, status: "ready" } : d))
+      );
       setIngestStatus(
         workerOut.truncatedFrom
-          ? `Indexed ${workerOut.totalChunks} of ${workerOut.truncatedFrom} chunks (1,000-chunk session cap; ${TEMPLATES[workerOut.template].label}).`
+          ? `Indexed ${workerOut.totalChunks} of ${workerOut.truncatedFrom} chunks (1,000-chunk cap; ${TEMPLATES[workerOut.template].label}).`
           : `Indexed ${workerOut.totalChunks} chunks (${TEMPLATES[workerOut.template].label} template).`
       );
       setPasteTitle("");
@@ -283,30 +333,34 @@ export function InkwellApp() {
       setShowPaste(false);
       await refreshNotebook();
     } catch (err) {
-      setIngestStatus(err instanceof Error ? err.message : "Ingest paused; batch kept in IndexedDB.");
+      const msg = err instanceof Error ? err.message : "Ingest paused; batch kept in IndexedDB.";
+      setIngestError(msg);
+      setIngestStatus("");
       await refreshNotebook();
     } finally {
       setOptimisticDoc(null);
       setIngesting(false);
-      setPendingCount((await listPendingBatches()).length);
     }
   };
 
   const handleSelectedFile = async (file: File) => {
     setIngesting(true);
+    setIngestError("");
+    setEvictedBanner(false);
     setIngestStatus(`Parsing ${file.name}...`);
-    setOptimisticDoc({ doc_id: "pending", doc_title: file.name, progressLabel: "Parsing..." });
     try {
       const parsed = await parseBrowserFile(file);
       if (!parsed.text.trim()) {
-        setIngestStatus(`No extractable text found in ${file.name} (scanned PDFs require offline OCR).`);
-        setOptimisticDoc(null);
+        setIngestStatus("");
+        setIngestError(
+          `No extractable text found in ${file.name}. Scanned/image-only PDFs require offline OCR (notebooks/04_offline_ocr_ingest.ipynb).`
+        );
       } else {
         await ingestTextOrBlocks(parsed.title, parsed.text, parsed.blocks, file);
       }
     } catch (err) {
-      setIngestStatus(err instanceof Error ? err.message : `Failed to parse ${file.name}`);
-      setOptimisticDoc(null);
+      setIngestStatus("");
+      setIngestError(err instanceof Error ? err.message : `Failed to parse ${file.name}`);
     } finally {
       setIngesting(false);
       if (fileInputRef.current) fileInputRef.current.value = "";
@@ -317,6 +371,7 @@ export function InkwellApp() {
     const pending = await listPendingBatches();
     if (pending.length === 0) return;
     setIngesting(true);
+    setIngestError("");
     try {
       await sendBatchesToServer(
         pending.map((p) => p.batch),
@@ -325,12 +380,17 @@ export function InkwellApp() {
       setIngestStatus("Retried pending batches successfully.");
       await refreshNotebook();
     } catch (err) {
-      setIngestStatus(err instanceof Error ? err.message : "Retry failed");
+      setIngestError(err instanceof Error ? err.message : "Retry failed");
+      await refreshNotebook();
     } finally {
       setOptimisticDoc(null);
       setIngesting(false);
-      setPendingCount((await listPendingBatches()).length);
     }
+  };
+
+  const dismissPendingBatches = async () => {
+    await clearAllPendingBatches();
+    setPendingBatches([]);
   };
 
   const runEnrichSummaries = async () => {
@@ -448,7 +508,10 @@ export function InkwellApp() {
     await clearAllLocalData();
     setChatHistory([]);
     setPinnedDocIds([]);
+    setPendingBatches([]);
     setIngestStatus("");
+    setIngestError("");
+    setEvictedBanner(false);
     setConfirmDeleteOpen(false);
     setSettingsOpen(false);
     dispatch({ type: "reset" });
@@ -481,6 +544,9 @@ export function InkwellApp() {
   };
 
   const desktopGridCols = `${leftOpen ? "280px" : "0px"} minmax(0, 1fr) ${rightOpen ? "400px" : "0px"}`;
+  const activeModeConfigured =
+    configuredInfo === null ||
+    (mode === "standard" ? configuredInfo.llm_standard !== false : configuredInfo.llm_private !== false);
 
   return (
     <div className="shell-root">
@@ -516,6 +582,7 @@ export function InkwellApp() {
               className="seg-btn"
               onClick={() => setMode("standard")}
               aria-pressed={mode === "standard"}
+              title="Uses Google Gemini Flash with Groq fallback; enables Overview summaries"
             >
               Standard (Gemini)
             </button>
@@ -524,6 +591,7 @@ export function InkwellApp() {
               className="seg-btn"
               onClick={() => setMode("private")}
               aria-pressed={mode === "private"}
+              title="Uses Groq with Zero Data Retention enabled and Cloudflare fallback"
             >
               Private (Groq ZDR)
             </button>
@@ -676,7 +744,7 @@ export function InkwellApp() {
             )}
 
             {activeWs && (
-              <div style={{ display: "grid", gap: 8 }}>
+              <div style={{ display: "grid", gap: 6 }}>
                 <div className="segmented" role="group" aria-label="Workspace thread mode" style={{ width: "100%", display: "grid", gridTemplateColumns: "1fr 1fr" }}>
                   <button
                     type="button"
@@ -688,6 +756,7 @@ export function InkwellApp() {
                         headers: { "Content-Type": "application/json" },
                         body: JSON.stringify({ action: "update", workspace_id: activeWs.id, mode: "ask" })
                       });
+                      setChatHistory([]);
                       await refreshNotebook();
                     }}
                   >
@@ -710,8 +779,26 @@ export function InkwellApp() {
                   </button>
                 </div>
 
+                <div className="muted" style={{ fontSize: "0.75rem", display: "flex", justifyContent: "space-between", alignItems: "center", gap: 6 }}>
+                  <span>
+                    {activeWs.mode === "chat"
+                      ? `4-turn memory active (${Math.floor(chatHistory.length / 2)}/4 turns)`
+                      : "Single-turn: questions run independently"}
+                  </span>
+                  {activeWs.mode === "chat" && chatHistory.length > 0 && (
+                    <button
+                      type="button"
+                      className="btn"
+                      style={{ minHeight: 28, padding: "2px 8px", fontSize: "0.72rem" }}
+                      onClick={() => setChatHistory([])}
+                    >
+                      Clear
+                    </button>
+                  )}
+                </div>
+
                 {expertMode && (
-                  <div style={{ display: "grid", gap: 6 }}>
+                  <div style={{ display: "grid", gap: 6, marginTop: 4 }}>
                     <textarea
                       rows={2}
                       maxLength={500}
@@ -786,7 +873,7 @@ export function InkwellApp() {
               <button
                 type="button"
                 className="btn"
-                style={{ flex: 1, fontSize: "0.82rem" }}
+                style={{ flex: 1, fontSize: "0.8rem" }}
                 onClick={() => setShowPaste((v) => !v)}
                 aria-expanded={showPaste}
               >
@@ -795,13 +882,15 @@ export function InkwellApp() {
               <button
                 type="button"
                 className="btn"
-                style={{ fontSize: "0.82rem" }}
+                style={{ fontSize: "0.8rem" }}
                 onClick={() => setShowAdvancedTpl((v) => !v)}
                 aria-expanded={showAdvancedTpl}
-                title="Advanced chunking options"
+                title="Select chunking template"
               >
-                {showAdvancedTpl ? <ChevronDown size={14} /> : <ChevronRight size={14} />}
-                <span>Template</span>
+                <SlidersHorizontal size={14} aria-hidden="true" />
+                <span>
+                  {selectedTemplate === "auto" ? "Auto" : TEMPLATES[selectedTemplate].label}
+                </span>
               </button>
             </div>
 
@@ -857,10 +946,48 @@ export function InkwellApp() {
               </div>
             )}
 
-            {pendingCount > 0 && (
-              <button type="button" className="btn" style={{ marginTop: 8, width: "100%" }} onClick={() => void retryPendingBatches()}>
-                Retry {pendingCount} Pending Batch(es)
-              </button>
+            {ingestError && (
+              <div className="banner banner-error" role="alert" style={{ marginTop: 8, fontSize: "0.82rem", display: "flex", justifyContent: "space-between", alignItems: "flex-start", gap: 6 }}>
+                <div style={{ display: "flex", gap: 6, alignItems: "flex-start" }}>
+                  <AlertCircle size={16} aria-hidden="true" style={{ flexShrink: 0, marginTop: 2 }} />
+                  <span>{ingestError}</span>
+                </div>
+                <button
+                  type="button"
+                  className="btn-icon"
+                  style={{ minHeight: 28, minWidth: 28 }}
+                  onClick={() => setIngestError("")}
+                  aria-label="Dismiss upload error"
+                >
+                  <X size={14} aria-hidden="true" />
+                </button>
+              </div>
+            )}
+
+            {pendingBatches.length > 0 && (
+              <div className="pill-row" style={{ marginTop: 8 }}>
+                <button
+                  type="button"
+                  className="btn"
+                  style={{ flex: 1, fontSize: "0.8rem" }}
+                  onClick={() => void retryPendingBatches()}
+                >
+                  <RotateCw size={14} aria-hidden="true" />
+                  <span>
+                    Retry {pendingBatches[0]!.batch.doc_title.slice(0, 18)} ({pendingBatches.length})
+                  </span>
+                </button>
+                <button
+                  type="button"
+                  className="btn-icon"
+                  style={{ minHeight: 38, minWidth: 38 }}
+                  onClick={() => void dismissPendingBatches()}
+                  aria-label="Dismiss pending batches"
+                  title="Discard unsent pending batches"
+                >
+                  <X size={15} aria-hidden="true" />
+                </button>
+              </div>
             )}
           </section>
 
@@ -870,7 +997,7 @@ export function InkwellApp() {
               Workspace Docs ({wsDocs.length + (optimisticDoc && !wsDocs.some((d) => d.doc_id === optimisticDoc.doc_id) ? 1 : 0)})
             </h2>
 
-            {optimisticDoc && (
+            {optimisticDoc && !wsDocs.some((d) => d.doc_id === optimisticDoc.doc_id) && (
               <div className="card" style={{ padding: 10, marginBottom: 8, background: "var(--accent-soft)" }}>
                 <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 6 }}>
                   <span style={{ fontSize: "0.84rem", fontWeight: 600 }}>{optimisticDoc.doc_title}</span>
@@ -885,17 +1012,22 @@ export function InkwellApp() {
               <ul style={{ listStyle: "none", padding: 0, margin: 0, display: "grid", gap: 8 }}>
                 {wsDocs.map((d) => {
                   const pinned = pinnedDocIds.includes(d.doc_id);
-                  const statusLabel = d.status ?? "ready";
+                  const isUploadingThis = optimisticDoc?.doc_id === d.doc_id;
+                  const statusLabel = isUploadingThis ? optimisticDoc.progressLabel : (d.status ?? "ready");
+                  const isReady = !isUploadingThis && statusLabel === "ready";
                   return (
                     <li key={d.doc_id} className="card" style={{ padding: 10 }}>
                       <div style={{ display: "flex", justifyContent: "space-between", alignItems: "flex-start", gap: 6 }}>
                         <div style={{ display: "flex", alignItems: "center", gap: 6, minWidth: 0 }}>
                           <FileText size={14} aria-hidden="true" style={{ flexShrink: 0, color: "var(--ink-muted)" }} />
-                          <span style={{ fontWeight: 600, fontSize: "0.84rem", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                          <span
+                            title={d.doc_title}
+                            style={{ fontWeight: 600, fontSize: "0.84rem", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}
+                          >
                             {d.doc_title}
                           </span>
                         </div>
-                        <span className={`badge ${statusLabel === "ready" ? "badge-ready" : "badge-warn"}`}>
+                        <span className={`badge ${isReady ? "badge-ready" : "badge-warn"}`}>
                           {statusLabel}
                         </span>
                       </div>
@@ -949,6 +1081,7 @@ export function InkwellApp() {
                           style={{ minHeight: 34, padding: "2px 8px", fontSize: "0.76rem", color: "var(--danger)" }}
                           title="Delete document permanently"
                           onClick={async () => {
+                            await clearPendingBatchesForDoc(d.doc_id);
                             await fetch(`/api/notebook?doc_id=${encodeURIComponent(d.doc_id)}`, {
                               method: "DELETE"
                             });
@@ -989,7 +1122,7 @@ export function InkwellApp() {
                           await refreshNotebook();
                         }}
                       >
-                        + {d.doc_title}
+                        <Plus size={12} aria-hidden="true" /> {d.doc_title}
                       </button>
                     ))}
                 </div>
@@ -1004,8 +1137,23 @@ export function InkwellApp() {
           className={`pane-center ${mobilePane !== "notebook" ? "pane-hidden-mobile" : ""}`}
         >
           {evictedBanner && (
+            <div className="banner banner-warn" role="status" style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8 }}>
+              <span>Your previous notebook expired after 7 days of inactivity and was cleared.</span>
+              <button
+                type="button"
+                className="btn-icon"
+                style={{ minHeight: 28, minWidth: 28 }}
+                onClick={() => setEvictedBanner(false)}
+                aria-label="Dismiss expiration notice"
+              >
+                <X size={14} aria-hidden="true" />
+              </button>
+            </div>
+          )}
+
+          {!activeModeConfigured && (
             <div className="banner banner-warn" role="status">
-              Your previous notebook expired after 7 days of inactivity and was cleared.
+              <strong>LLM API keys not set on server:</strong> Add <code>GEMINI_API_KEY</code> or <code>GROQ_API_KEY</code> in deployment Environment Variables to enable generated answers. Until then, queries return ranked source passages.
             </div>
           )}
 
@@ -1040,18 +1188,28 @@ export function InkwellApp() {
                 </button>
               </div>
 
-              <div className="segmented" role="group" aria-label="Retrieval preset">
-                {(["fast", "balanced", "thorough", "overview"] as PresetId[]).map((p) => (
-                  <button
-                    key={p}
-                    type="button"
-                    className="seg-btn"
-                    onClick={() => setPreset(p)}
-                    aria-pressed={preset === p}
-                  >
-                    {p.charAt(0).toUpperCase() + p.slice(1)}
-                  </button>
-                ))}
+              <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: 8 }}>
+                <div className="segmented" role="group" aria-label="Retrieval preset">
+                  {(["fast", "balanced", "thorough", "overview"] as PresetId[]).map((p) => (
+                    <button
+                      key={p}
+                      type="button"
+                      className="seg-btn"
+                      onClick={() => setPreset(p)}
+                      aria-pressed={preset === p}
+                    >
+                      {p.charAt(0).toUpperCase() + p.slice(1)}
+                    </button>
+                  ))}
+                </div>
+
+                <span className="muted" style={{ fontSize: "0.78rem" }}>
+                  {mode === "private"
+                    ? "Private: Groq ZDR (no Gemini/Jina/Cohere)"
+                    : "Standard: Gemini Flash + hybrid rerank"}
+                  {" · "}
+                  {activeWs?.mode === "chat" ? "Chat (4-turn)" : "Ask (1-turn)"}
+                </span>
               </div>
             </form>
 

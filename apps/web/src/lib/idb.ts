@@ -14,6 +14,7 @@ export interface StoredOriginalFile {
 export interface PendingBatchRecord {
   key: string;
   doc_id: string;
+  created_at?: number;
   batch: IngestBatch;
 }
 
@@ -74,6 +75,7 @@ export async function queuePendingBatch(docId: string, batch: IngestBatch): Prom
     const record: PendingBatchRecord = {
       key: `${docId}::${batch.batch_index}`,
       doc_id: docId,
+      created_at: Date.now(),
       batch
     };
     await runTx("pending_batches", "readwrite", (s) => s.put(record));
@@ -85,6 +87,27 @@ export async function queuePendingBatch(docId: string, batch: IngestBatch): Prom
 export async function removePendingBatch(docId: string, batchIndex: number): Promise<void> {
   try {
     await runTx("pending_batches", "readwrite", (s) => s.delete(`${docId}::${batchIndex}`));
+  } catch {
+    // Ignore
+  }
+}
+
+export async function clearPendingBatchesForDoc(docId: string): Promise<void> {
+  try {
+    const all = await listPendingBatches();
+    for (const rec of all) {
+      if (rec.doc_id === docId) {
+        await runTx("pending_batches", "readwrite", (s) => s.delete(rec.key));
+      }
+    }
+  } catch {
+    // Ignore
+  }
+}
+
+export async function clearAllPendingBatches(): Promise<void> {
+  try {
+    await runTx("pending_batches", "readwrite", (s) => s.clear());
   } catch {
     // Ignore
   }

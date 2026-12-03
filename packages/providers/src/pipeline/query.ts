@@ -616,7 +616,7 @@ export async function* runQueryPipeline(params: {
 
   // Handle Rung 6 (BM25 passages-only, NO LLM generation)
   if (bm25Only) {
-    const banner = "Answer checks are limited right now; check the sources yourself";
+    const banner = "Answer checks are limited right now; check the sources yourself.";
     yield emitAndRecord({
       type: "router",
       mode: request.mode,
@@ -627,7 +627,13 @@ export async function* runQueryPipeline(params: {
       banner
     });
     yield emitAndRecord({ type: "sources", sources, passages_only: true });
-    yield emitAndRecord({ type: "answer.delta", delta: banner });
+    yield emitAndRecord({
+      type: "answer.delta",
+      delta:
+        sources.length > 0
+          ? `Found ${sources.length} keyword-matched passage(s) in the Sources panel.`
+          : "No keyword-matched passages were found in this workspace."
+    });
     yield emitAndRecord({
       type: "done",
       answerable: sources.length > 0 ? "partial" : "no",
@@ -647,8 +653,11 @@ export async function* runQueryPipeline(params: {
   // Stage 9: Generate (1 logical LLM call; silent pre-token fallback counts as 1 logical call)
   const llmChain = await router.selectLlmChain(request.mode, 4500);
   if (llmChain.length === 0) {
-    // Rung 5: All LLMs exhausted -> return ranked passages with quota-reset notice
-    const banner = "All LLM providers are temporarily unavailable or over quota; returning ranked source passages.";
+    // Rung 5: All LLMs unconfigured or exhausted -> return ranked passages cleanly without duplicating banner text
+    const anyConfigured = router.hasConfiguredLlm(request.mode);
+    const banner = anyConfigured
+      ? "All LLM providers are temporarily unavailable or over quota; returning ranked source passages."
+      : `No LLM API keys are configured for ${request.mode} mode on this server; returning ranked source passages.`;
     yield emitAndRecord({
       type: "router",
       mode: request.mode,
@@ -659,7 +668,13 @@ export async function* runQueryPipeline(params: {
       banner
     });
     yield emitAndRecord({ type: "sources", sources, unreranked, passages_only: true });
-    yield emitAndRecord({ type: "answer.delta", delta: banner });
+    yield emitAndRecord({
+      type: "answer.delta",
+      delta:
+        sources.length > 0
+          ? `Showing the top ${sources.length} ranked source passage(s) in the Sources panel for manual inspection.`
+          : "No relevant source passages were found for this query."
+    });
     yield emitAndRecord({
       type: "done",
       answerable: "partial",

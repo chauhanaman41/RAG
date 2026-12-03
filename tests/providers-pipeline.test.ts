@@ -263,14 +263,22 @@ describe("ProviderRouter, atomic limits, abuse, and all 7 degradation rungs", ()
     // Rung 4 also active when verifier unavailable
     expect(r3Verify && r3Verify.type === "verify" && r3Verify.unchecked).toBe(true);
 
-    // Rung 5: All LLMs exhausted -> ranked passages returned cleanly
+    // Rung 5: All LLMs unconfigured/exhausted -> ranked passages returned cleanly without duplicating banner text
     const r5Router = new ProviderRouter({
       llms: { gemini: null, groq: null, cloudflare: null }
     });
     await seedSampleDoc(r5Router);
     const r5Events = await collectQuery(r5Router, "Meridian termination notice");
     const r5Done = r5Events.find((e) => e.type === "done");
+    const r5RouterEv = r5Events.find((e) => e.type === "router");
+    const r5Delta = r5Events.find((e) => e.type === "answer.delta");
     expect(r5Done && r5Done.type === "done" && r5Done.degraded_rung).toBe(5);
+    expect(r5RouterEv && r5RouterEv.type === "router" && r5RouterEv.banner).toContain(
+      "No LLM API keys are configured"
+    );
+    expect(r5Delta && r5Delta.type === "answer.delta" && r5Delta.delta).toMatch(
+      /ranked source passage\(s\) in the Sources panel/
+    );
 
     // Rung 6: Embeddings down -> BM25 passages-only with exact banner & 0 LLM calls
     const r6Router = new ProviderRouter({
@@ -283,11 +291,15 @@ describe("ProviderRouter, atomic limits, abuse, and all 7 degradation rungs", ()
     r6Router.recordFailure("embed:cloudflare");
     const r6Events = await collectQuery(r6Router, "Meridian snapshots 30 days");
     const r6Done = r6Events.find((e) => e.type === "done");
+    const r6RouterEv = r6Events.find((e) => e.type === "router");
     const r6Delta = r6Events.find((e) => e.type === "answer.delta");
     expect(r6Done && r6Done.type === "done" && r6Done.degraded_rung).toBe(6);
     expect(r6Done && r6Done.type === "done" && r6Done.llm_calls_used).toBe(0);
-    expect(r6Delta && r6Delta.type === "answer.delta" && r6Delta.delta).toBe(
-      "Answer checks are limited right now; check the sources yourself"
+    expect(r6RouterEv && r6RouterEv.type === "router" && r6RouterEv.banner).toBe(
+      "Answer checks are limited right now; check the sources yourself."
+    );
+    expect(r6Delta && r6Delta.type === "answer.delta" && r6Delta.delta).toMatch(
+      /keyword-matched passage\(s\) in the Sources panel\./
     );
 
     // Rung 7: Vector DB unreachable

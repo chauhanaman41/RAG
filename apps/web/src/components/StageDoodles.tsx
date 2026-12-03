@@ -1,16 +1,16 @@
 "use client";
 
 import { useState } from "react";
-import { Check, ChevronDown, ChevronRight, Sparkles } from "lucide-react";
+import { Check, ChevronDown, ChevronRight, Loader2 } from "lucide-react";
 import type { StageTiming } from "@/lib/sse-reducer";
 
 const STAGE_LABELS: Record<string, string> = {
-  guard: "Guard",
-  plan: "Plan",
-  retrieve: "Hybrid + MMR",
-  rerank: "Rerank",
-  generate: "Generate",
-  verify: "Verify"
+  guard: "Checking access",
+  plan: "Planning",
+  retrieve: "Searching sources",
+  rerank: "Reranking",
+  generate: "Writing answer",
+  verify: "Verifying citations"
 };
 
 export function StageDoodles({
@@ -54,7 +54,7 @@ export function StageDoodles({
           <div className="stepper-line" style={{ marginTop: 6 }}>
             {stages.map((s, i) => (
               <span key={s.stage} style={{ display: "inline-flex", alignItems: "center", gap: 4 }}>
-                {i > 0 && <span aria-hidden="true">→</span>}
+                {i > 0 && <ChevronRight size={12} aria-hidden="true" />}
                 <span>{STAGE_LABELS[s.stage] ?? s.stage}</span>
                 {typeof s.ms === "number" && <span className="mono muted">({s.ms}ms)</span>}
               </span>
@@ -73,10 +73,10 @@ export function StageDoodles({
       aria-label="Live retrieval and generation stages"
       style={{ marginTop: 10 }}
     >
-      <Sparkles size={14} className="doodle-anim" aria-hidden="true" style={{ color: "var(--accent)" }} />
+      <Loader2 size={14} className="doodle-anim" aria-hidden="true" style={{ color: "var(--accent)" }} />
       {stages.map((s, idx) => (
         <span key={s.stage} style={{ display: "inline-flex", alignItems: "center", gap: 4 }}>
-          {idx > 0 && <span aria-hidden="true">→</span>}
+          {idx > 0 && <ChevronRight size={12} aria-hidden="true" />}
           <span
             style={{
               fontWeight: s.status === "running" ? 600 : 400,

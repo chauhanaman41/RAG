@@ -337,6 +337,15 @@ export class ProviderRouter {
     await this.state.incrBy("jina:tokens_used", tokens);
   }
 
+  hasConfiguredLlm(mode: ModeId): boolean {
+    const order = getConfig().providers.llms[mode];
+    return order.some((id) => {
+      if (id !== "gemini" && id !== "groq" && id !== "cloudflare") return false;
+      const client = this.llms[id];
+      return Boolean(client && client.supportsMode(mode));
+    });
+  }
+
   async getStatus(includeOwnerDetails: boolean): Promise<Record<string, unknown>> {
     const cfg = getConfig();
     const day = utcDayKey();
@@ -346,9 +355,18 @@ export class ProviderRouter {
     const stale =
       !lastHeartbeat || Date.now() - Date.parse(lastHeartbeat) > stalenessMs;
 
+    const configured = {
+      llm_standard: this.hasConfiguredLlm("standard"),
+      llm_private: this.hasConfiguredLlm("private"),
+      cloudflare_ai: !this.embedder.isLocalFallback,
+      vector_db: !(this.vector instanceof MemoryVectorStore),
+      redis: !(this.state instanceof MemoryStateStore)
+    };
+
     const baseStatus = {
       ok: true,
       mode_defaults: { standard: "gemini", private: "groq" },
+      configured,
       providers: cfg.providers.providers.map((p) => ({
         id: p.id,
         name: p.name,

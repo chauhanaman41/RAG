@@ -1,5 +1,5 @@
 import { getConfig, resolveIpCeilings } from "@inkwell/core";
-import { utcDayKey } from "@inkwell/providers";
+import { MemoryStateStore, utcDayKey } from "@inkwell/providers";
 import { NextResponse } from "next/server";
 import {
   clearSessionCookieHeader,
@@ -9,6 +9,7 @@ import {
 } from "@/lib/http";
 
 export const runtime = "nodejs";
+export const dynamic = "force-dynamic";
 
 export async function GET(req: Request) {
   try {
@@ -18,7 +19,7 @@ export async function GET(req: Request) {
     const cfg = getConfig().limits;
 
     const existingBeforeTouch = await ctx.router.state.getSessionMeta(ctx.sessionId);
-    const evicted = !ctx.isNewSession && existingBeforeTouch === null;
+    const isPersistentState = !(ctx.router.state instanceof MemoryStateStore);
 
     await ctx.router.state.touchSession(
       ctx.sessionId,
@@ -26,54 +27,62 @@ export async function GET(req: Request) {
       cfg.session_advisory.touch_debounce_seconds
     );
 
-  const session = await ctx.router.state.getSessionMeta(ctx.sessionId);
-  if (session && session.documents.length === 0) {
-    // Heal session metadata from Qdrant if chunks exist in vector store without Redis doc meta
-    try {
-      const orphaned = await ctx.router.vector.listSessionChunks(ctx.sessionId, { kind: "chunk" });
-      if (orphaned.length > 0) {
-        const byDoc = new Map<string, typeof orphaned>();
-        for (const c of orphaned) {
-          const arr = byDoc.get(c.doc_id) ?? [];
-          arr.push(c);
-          byDoc.set(c.doc_id, arr);
-        }
-        for (const [docId, list] of byDoc.entries()) {
-          const first = list[0]!;
-          session.documents.push({
-            doc_id: docId,
-            doc_title: first.doc_title,
-            doc_hash: first.doc_hash,
-            template: "general",
-            chunk_count: list.length,
-            total_tokens: list.reduce((a, c) => a + c.token_count, 0),
-            workspace_ids: first.workspace_ids,
-            status: "ready",
-            created_at: new Date().toISOString()
-          });
-          for (const wsId of first.workspace_ids) {
-            const ws = session.workspaces.find((w) => w.id === wsId);
-            if (ws && !ws.doc_ids.includes(docId)) ws.doc_ids.push(docId);
+    const session = await ctx.router.state.getSessionMeta(ctx.sessionId);
+    let healedFromVector = false;
+    if (session && session.documents.length === 0) {
+      // Heal session metadata from Qdrant if chunks exist in vector store without Redis doc meta
+      try {
+        const orphaned = await ctx.router.vector.listSessionChunks(ctx.sessionId, { kind: "chunk" });
+        if (orphaned.length > 0) {
+          healedFromVector = true;
+          const byDoc = new Map<string, typeof orphaned>();
+          for (const c of orphaned) {
+            const arr = byDoc.get(c.doc_id) ?? [];
+            arr.push(c);
+            byDoc.set(c.doc_id, arr);
           }
+          for (const [docId, list] of byDoc.entries()) {
+            const first = list[0]!;
+            session.documents.push({
+              doc_id: docId,
+              doc_title: first.doc_title,
+              doc_hash: first.doc_hash,
+              template: "general",
+              chunk_count: list.length,
+              total_tokens: list.reduce((a, c) => a + c.token_count, 0),
+              workspace_ids: first.workspace_ids,
+              status: "ready",
+              created_at: new Date().toISOString()
+            });
+            for (const wsId of first.workspace_ids) {
+              const ws = session.workspaces.find((w) => w.id === wsId);
+              if (ws && !ws.doc_ids.includes(docId)) ws.doc_ids.push(docId);
+            }
+          }
+          await ctx.router.state.saveSessionMeta(session);
         }
-        await ctx.router.state.saveSessionMeta(session);
+      } catch {
+        // Best-effort sync
       }
-    } catch {
-      // Best-effort sync
     }
-  }
-  const day = utcDayKey();
-  const ipCeil = resolveIpCeilings(ctx.ip);
 
-  const [ipQueryUsed, ipIngestUsed] = await Promise.all([
-    ctx.router.state.getInt(`cf:ip:query:${day}:${ctx.ip}`),
-    ctx.router.state.getInt(`cf:ip:ingest:${day}:${ctx.ip}`)
-  ]);
+    const evicted =
+      !ctx.isNewSession &&
+      isPersistentState &&
+      existingBeforeTouch === null &&
+      !healedFromVector;
 
-  const totalChunks = (session?.documents ?? []).reduce((a, d) => a + d.chunk_count, 0);
+    const day = utcDayKey();
+    const ipCeil = resolveIpCeilings(ctx.ip);
 
-  return withSessionCookie(
-    NextResponse.json({
+    const [ipQueryUsed, ipIngestUsed] = await Promise.all([
+      ctx.router.state.getInt(`cf:ip:query:${day}:${ctx.ip}`),
+      ctx.router.state.getInt(`cf:ip:ingest:${day}:${ctx.ip}`)
+    ]);
+
+    const totalChunks = (session?.documents ?? []).reduce((a, d) => a + d.chunk_count, 0);
+
+    const res = NextResponse.json({
       session_id: ctx.sessionId,
       evicted,
       last_active_at: session?.last_active_at ?? new Date().toISOString(),
@@ -86,9 +95,9 @@ export async function GET(req: Request) {
         ip_ingest_neurons_remaining: Math.max(0, ipCeil.ingestNeuronsDay - ipIngestUsed),
         session_chunks_remaining: Math.max(0, cfg.session_advisory.max_chunks - totalChunks)
       }
-    }),
-    ctx
-  );
+    });
+    res.headers.set("Cache-Control", "no-store");
+    return withSessionCookie(res, ctx);
   } catch (err) {
     return NextResponse.json(
       { error: sanitizePublicError(err, "Failed to load notebook") },
