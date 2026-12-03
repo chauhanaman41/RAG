@@ -1,0 +1,16 @@
+{
+  "inkwell-guard": {
+    "PreToolUse": [
+      {
+        "matcher": "run_command|read_file|write_file|edit_file",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node D:/RAG/scripts/hooks/guard.mjs",
+            "timeout": 10
+          }
+        ]
+      }
+    ]
+  }
+}
