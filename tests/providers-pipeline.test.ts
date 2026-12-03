@@ -657,4 +657,107 @@ describe("Milestone 3-4: Unified ingest, Redis persistence, grounded JSON answer
     expect(evsMalformed.find((e) => e.type === "viz")).toBeUndefined();
     expect(evsMalformed.find((e) => e.type === "done")?.type).toBe("done");
   });
+
+  it("includes all 120 pages and last 100 chars at 300,000 workspace chars without silent truncation, and emits visible notice if forced truncation occurs", async () => {
+    let capturedPrompt1 = "";
+    const captureLlm = makeMockLlm("gemini", "gemini-2.5-flash", (prompt) => {
+      capturedPrompt1 = prompt;
+      return JSON.stringify({
+        found: true,
+        answer: "End marker confirmed [1].",
+        citations: [{ doc: "Long Book.pdf", page: 120 }],
+        visual: null
+      });
+    });
+
+    // 1. Construct exact 300,000 chars over 120 pages:
+    // cleanPages joined by "\n\n" -> 119 separators = 238 chars; 300,000 - 238 = 299,762 chars across 120 pages
+    const page120Tail = "FINAL_TAIL_MARKER_" + "Z".repeat(82); // 100 chars
+    const totalPageBodyTarget = 300_000 - 119 * 2;
+    const baseLen = Math.floor((totalPageBodyTarget - page120Tail.length) / 119);
+    const remainder = (totalPageBodyTarget - page120Tail.length) - baseLen * 119;
+    const pages: Record<string, string> = {};
+    for (let p = 1; p <= 119; p++) {
+      const len = baseLen + (p <= remainder ? 1 : 0);
+      const prefix = `P${p}_`;
+      pages[String(p)] = prefix + "a".repeat(len - prefix.length);
+    }
+    pages["120"] = page120Tail;
+
+    const router1 = new ProviderRouter({ llms: { gemini: captureLlm } });
+    const ing = await runUnifiedIngest({
+      router: router1,
+      sessionId: "sess_300k_120p",
+      ip: "127.0.0.1",
+      input: {
+        title: "Long Book.pdf",
+        workspace_id: "default",
+        text: Object.values(pages).join("\n\n"),
+        page_count: 120,
+        pages,
+        source_type: "pdf"
+      }
+    });
+    expect(ing.ok).toBe(true);
+    expect(ing.document?.char_count).toBe(300_000);
+
+    const evs1 = await collectQuery(router1, "Verify the tail of page 120", "sess_300k_120p");
+    expect(capturedPrompt1).toContain('<document title="Long Book" page="120">');
+    expect(capturedPrompt1).toContain(page120Tail);
+    const rEv1 = evs1.find((e) => e.type === "router");
+    expect(rEv1 && rEv1.type === "router" ? rEv1.banner : undefined).toBeUndefined();
+
+    // 2. Force truncation (> 300k context limit in state) -> must emit visible notice naming omitted pages
+    let capturedPrompt2 = "";
+    const captureLlm2 = makeMockLlm("gemini", "gemini-2.5-flash", (prompt) => {
+      capturedPrompt2 = prompt;
+      return JSON.stringify({
+        found: true,
+        answer: "First section read [1].",
+        citations: [{ doc: "Oversized", page: 1 }],
+        visual: null
+      });
+    });
+    const router2 = new ProviderRouter({ llms: { gemini: captureLlm2 } });
+    await router2.state.saveSessionMeta({
+      session_id: "sess_force_trunc",
+      created_at: new Date().toISOString(),
+      last_active_at: new Date().toISOString(),
+      workspaces: [{ id: "default", name: "Default", doc_ids: ["doc_huge"], created_at: new Date().toISOString(), updated_at: new Date().toISOString() }],
+      documents: [{
+        id: "doc_huge",
+        doc_id: "doc_huge",
+        title: "Oversized",
+        doc_title: "Oversized",
+        doc_hash: "a".repeat(64),
+        page_count: 3,
+        char_count: 340_000,
+        workspace_ids: ["default"],
+        created_at: new Date().toISOString()
+      }],
+      chunk_version: 1
+    });
+    await router2.state.saveDocumentContent("sess_force_trunc", {
+      id: "doc_huge",
+      title: "Oversized",
+      doc_hash: "a".repeat(64),
+      page_count: 3,
+      char_count: 340_000,
+      text: "huge",
+      pages: {
+        "1": "a".repeat(200_000),
+        "2": "b".repeat(120_000),
+        "3": "c".repeat(20_000)
+      },
+      created_at: new Date().toISOString()
+    });
+
+    const evs2 = await collectQuery(router2, "Summarize", "sess_force_trunc");
+    const rEv2 = evs2.find((e) => e.type === "router");
+    const banner2 = rEv2 && rEv2.type === "router" ? rEv2.banner ?? "" : "";
+    expect(banner2.toLowerCase()).toContain("omitted");
+    expect(banner2).toMatch(/2/);
+    expect(banner2).toMatch(/3/);
+    expect(capturedPrompt2).toContain('page="1"');
+  });
 });

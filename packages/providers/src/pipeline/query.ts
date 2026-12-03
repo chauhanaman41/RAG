@@ -149,21 +149,75 @@ function buildSystemPrompt(): string {
   ].join("\n");
 }
 
-function buildFullWorkspacePrompt(docs: LoadedWorkspaceDoc[], question: string, maxChars: number): string {
-  const parts: string[] = [];
-  let used = 0;
+function computeGeminiOverheadChars(
+  docs: LoadedWorkspaceDoc[],
+  question: string
+): number {
+  let overhead = "Documents:\n".length + `\n\nQuestion: ${question}`.length;
+  let nonEmptyPages = 0;
   for (const { content } of docs) {
     const pageNums = Object.keys(content.pages).sort((a, b) => Number(a) - Number(b));
     for (const pNum of pageNums) {
       const pText = content.pages[pNum] ?? "";
       if (!pText.trim()) continue;
-      const block = `<document title="${content.title}" page="${pNum}">\n${pText}\n</document>`;
-      if (used + block.length > maxChars && parts.length > 0) break;
-      parts.push(block.slice(0, maxChars));
-      used += block.length;
+      nonEmptyPages += 1;
+      overhead += `<document title="${content.title}" page="${pNum}">\n\n</document>`.length;
     }
   }
-  return `Documents:\n${parts.join("\n\n")}\n\nQuestion: ${question}`;
+  if (nonEmptyPages > 1) {
+    overhead += (nonEmptyPages - 1) * 2;
+  }
+  return overhead;
+}
+
+function formatOmittedPagesNotice(
+  omitted: Array<{ doc: string; page: string }>
+): string | undefined {
+  if (omitted.length === 0) return undefined;
+  const shown = omitted.slice(0, 8).map((o) => `${o.doc} p.${o.page}`);
+  const extra = omitted.length > 8 ? ` (+${omitted.length - 8} more)` : "";
+  return `Context limit reached; omitted pages: ${shown.join(", ")}${extra}.`;
+}
+
+function buildFullWorkspacePrompt(
+  docs: LoadedWorkspaceDoc[],
+  question: string,
+  maxChars: number
+): { prompt: string; omitted: Array<{ doc: string; page: string }> } {
+  const header = "Documents:\n";
+  const footer = `\n\nQuestion: ${question}`;
+  const parts: string[] = [];
+  const omitted: Array<{ doc: string; page: string }> = [];
+  let used = header.length + footer.length;
+  let hitCap = false;
+
+  for (const { content } of docs) {
+    const pageNums = Object.keys(content.pages).sort((a, b) => Number(a) - Number(b));
+    for (const pNum of pageNums) {
+      const pText = content.pages[pNum] ?? "";
+      if (!pText.trim()) continue;
+      if (hitCap) {
+        omitted.push({ doc: content.title, page: pNum });
+        continue;
+      }
+      const block = `<document title="${content.title}" page="${pNum}">\n${pText}\n</document>`;
+      const joinLen = parts.length > 0 ? 2 : 0;
+      if (used + joinLen + block.length > maxChars && parts.length > 0) {
+        hitCap = true;
+        omitted.push({ doc: content.title, page: pNum });
+        continue;
+      }
+      const clipped = parts.length === 0 && used + block.length > maxChars
+        ? block.slice(0, Math.max(200, maxChars - used))
+        : block;
+      parts.push(clipped);
+      used += joinLen + clipped.length;
+    }
+  }
+  return {
+    prompt: `${header}${parts.join("\n\n")}${footer}`,
+    omitted
+  };
 }
 
 function buildKeywordFilteredPrompt(
@@ -532,13 +586,16 @@ export async function* runQueryPipeline(params: {
   const gemini = router.llms.gemini;
   if (gemini && !router.isCircuitOpen("llm:gemini")) {
     try {
-      const geminiPrompt = buildFullWorkspacePrompt(loadedDocs, request.q, GEMINI_CONTEXT_CHAR_LIMIT);
-      const res = await runStructuredJsonCall(gemini, systemPrompt, geminiPrompt);
+      const geminiBaseCap = limits.payload_bounds.max_context_chars_gemini || GEMINI_CONTEXT_CHAR_LIMIT;
+      const geminiBudget = geminiBaseCap + computeGeminiOverheadChars(loadedDocs, request.q);
+      const built = buildFullWorkspacePrompt(loadedDocs, request.q, geminiBudget);
+      const res = await runStructuredJsonCall(gemini, systemPrompt, built.prompt);
       structuredResult = res.parsed;
       activeProviderId = gemini.id;
       activeModelName = gemini.model;
       totalCalls += res.callsUsed;
       allUsages.push(...res.usages);
+      fallbackBanner = formatOmittedPagesNotice(built.omitted);
       router.recordSuccess("llm:gemini");
     } catch (err) {
       totalCalls += err instanceof InvalidJsonResponseError ? 2 : 1;
@@ -568,11 +625,16 @@ export async function* runQueryPipeline(params: {
       lastError = new Error("Free quota exhausted on Groq");
     } else {
       try {
-        const trimmedForGroq = totalWorkspaceChars > GROQ_CONTEXT_CHAR_LIMIT;
-        const groqPrompt = trimmedForGroq
-          ? buildKeywordFilteredPrompt(loadedDocs, request.q, GROQ_CONTEXT_CHAR_LIMIT)
-          : buildFullWorkspacePrompt(loadedDocs, request.q, GROQ_CONTEXT_CHAR_LIMIT);
-        const res = await runStructuredJsonCall(groq, systemPrompt, groqPrompt);
+        const groqCap = limits.payload_bounds.max_context_chars_groq || GROQ_CONTEXT_CHAR_LIMIT;
+        const trimmedForGroq = totalWorkspaceChars > groqCap;
+        const groqBuilt = trimmedForGroq
+          ? { prompt: buildKeywordFilteredPrompt(loadedDocs, request.q, groqCap), omitted: [] }
+          : buildFullWorkspacePrompt(
+              loadedDocs,
+              request.q,
+              groqCap + computeGeminiOverheadChars(loadedDocs, request.q)
+            );
+        const res = await runStructuredJsonCall(groq, systemPrompt, groqBuilt.prompt);
         structuredResult = res.parsed;
         activeProviderId = groq.id;
         activeModelName = groq.model;
@@ -581,9 +643,11 @@ export async function* runQueryPipeline(params: {
         for (const u of res.usages) {
           await router.recordGroqTpd(u.input_tokens + u.output_tokens);
         }
-        fallbackBanner = trimmedForGroq
+        const omitNote = formatOmittedPagesNotice(groqBuilt.omitted);
+        const baseFallback = trimmedForGroq
           ? "Limited answer (fallback model)"
           : "Fallback model (Groq)";
+        fallbackBanner = omitNote ? `${baseFallback} · ${omitNote}` : baseFallback;
         router.recordSuccess("llm:groq");
       } catch (err) {
         totalCalls += err instanceof InvalidJsonResponseError ? 2 : 1;
