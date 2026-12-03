@@ -206,6 +206,13 @@ async function runCustomAcceptanceJson(): Promise<{ total: number; passed: numbe
   let failed = 0;
   for (let i = 0; i < cases.length; i++) {
     const c = cases[i]!;
+    if (c.expect_found && (!c.must_include || c.must_include.length === 0)) {
+      console.log(
+        `[FAIL] WEAK TEST Case ${i + 1} (${c.file}): expect_found=true requires non-empty must_include.`
+      );
+      failed++;
+      continue;
+    }
     const fullPath = resolveTestFile(c.file);
     if (!fs.existsSync(fullPath)) {
       console.log(`[FAIL] Case ${i + 1}: File missing (${c.file})`);
