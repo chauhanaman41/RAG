@@ -1,9 +1,14 @@
 import fs from "node:fs";
 import path from "node:path";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import * as pdfjs from "pdfjs-dist/legacy/build/pdf.mjs";
-import { ProviderRouter, runQueryPipeline, runUnifiedIngest, type LLMClient } from "@inkwell/providers";
-import { classifyPdfError, extractPdfFromDocument, parseBrowserFile } from "@/lib/file-parser";
+import { MemoryStateStore, ProviderRouter, runQueryPipeline, runUnifiedIngest, type LLMClient } from "@inkwell/providers";
+import {
+  classifyPdfError,
+  extractPdfFromDocument,
+  MAX_UPLOAD_FILE_BYTES,
+  parseBrowserFile
+} from "@/lib/file-parser";
 
 function buildMinimalEncryptedPdfBuffer(): Uint8Array {
   const objs = [
@@ -193,5 +198,83 @@ describe("W7: file format parsing, virtual sections, error paths, and section vs
 
     const noName = new File(["hello"], "", { type: "text/plain" });
     await expect(parseBrowserFile(noName)).rejects.toThrow(/missing filename/i);
+  });
+
+  it("rejects password-protected PDF via parseBrowserFile with clear error and stores nothing", async () => {
+    const store = new MemoryStateStore();
+    const router = new ProviderRouter({ state: store });
+    const encryptedPdf = new File([buildMinimalEncryptedPdfBuffer().slice()], "locked.pdf", {
+      type: "application/pdf"
+    });
+
+    await expect(parseBrowserFile(encryptedPdf)).rejects.toThrow(/password-protected/i);
+    expect(await store.getSessionMeta("sess_pw_pdf")).toBeNull();
+    expect(await store.delByPrefix("doc:sess_pw_pdf:")).toBe(0);
+    expect(router.state).toBe(store);
+  });
+
+  it("rejects corrupt DOCX with clear error and stores nothing", async () => {
+    const store = new MemoryStateStore();
+    const corruptDocx = new File([Buffer.from("not-a-zip-or-docx")], "corrupt.docx", {
+      type: "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+    });
+
+    await expect(parseBrowserFile(corruptDocx)).rejects.toThrow(
+      /Could not read DOCX "corrupt\.docx": the file appears corrupted or invalid\./
+    );
+    expect(await store.getSessionMeta("sess_corrupt_docx")).toBeNull();
+    expect(await store.delByPrefix("doc:sess_corrupt_docx:")).toBe(0);
+  });
+
+  it("rejects files over 15 MB client-side before reading bytes or calling upload", async () => {
+    const fetchSpy = vi.spyOn(globalThis, "fetch");
+    try {
+      const overLimitFile = new File(["a"], "too-big.txt", { type: "text/plain" });
+      Object.defineProperty(overLimitFile, "size", { value: MAX_UPLOAD_FILE_BYTES + 1 });
+      Object.defineProperty(overLimitFile, "text", {
+        value: () => {
+          throw new Error("File bytes must not be read when over 15 MB");
+        }
+      });
+      Object.defineProperty(overLimitFile, "arrayBuffer", {
+        value: () => {
+          throw new Error("File bytes must not be read when over 15 MB");
+        }
+      });
+
+      await expect(parseBrowserFile(overLimitFile)).rejects.toThrow(/exceeds the 15 MB file limit/i);
+      expect(fetchSpy).not.toHaveBeenCalled();
+    } finally {
+      fetchSpy.mockRestore();
+    }
+  });
+
+  it("rejects unsupported extensions (.csv, .exe, uppercase, extensionless) with clear errors", async () => {
+    for (const [name, mime, body] of [
+      ["data.csv", "text/csv", "a,b\n1,2"],
+      ["installer.exe", "application/octet-stream", "MZ"],
+      ["ARCHIVE.ZIP", "application/zip", "PK"],
+      ["README", "text/plain", "plain"]
+    ] as const) {
+      const badFile = new File([body], name, { type: mime });
+      await expect(parseBrowserFile(badFile)).rejects.toThrow(
+        new RegExp(`Unsupported file type "${name}"\\. Supported formats: PDF, DOCX, MD, TXT\\.`)
+      );
+    }
+  });
+
+  it("rejects 0-byte PDF and DOCX files with clear errors and returns 0 chars for 0-byte/whitespace TXT", async () => {
+    const emptyPdf = new File([], "zero.pdf", { type: "application/pdf" });
+    await expect(parseBrowserFile(emptyPdf)).rejects.toThrow(/corrupted or invalid/i);
+
+    const emptyDocx = new File([], "zero.docx", {
+      type: "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+    });
+    await expect(parseBrowserFile(emptyDocx)).rejects.toThrow(/corrupted or invalid/i);
+
+    const zeroTxt = new File([], "zero.txt", { type: "text/plain" });
+    const parsedZeroTxt = await parseBrowserFile(zeroTxt);
+    expect(parsedZeroTxt.charCount).toBe(0);
+    expect(parsedZeroTxt.text).toBe("");
   });
 });

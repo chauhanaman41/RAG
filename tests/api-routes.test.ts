@@ -1,8 +1,15 @@
 import fs from "node:fs";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { MAX_WORKSPACE_CHARS, sanitizeErrorMessage, sha256Hex, type SSEEvent } from "@inkwell/core";
-import { MemoryStateStore, ProviderRouter, type LLMClient } from "@inkwell/providers";
+import {
+  buildQueryCacheKey,
+  MAX_WORKSPACE_CHARS,
+  sanitizeErrorMessage,
+  sha256Hex,
+  type SSEEvent
+} from "@inkwell/core";
+import { MemoryStateStore, ProviderRouter, runUnifiedIngest, type LLMClient } from "@inkwell/providers";
+import { PROMPT_VERSION } from "../packages/providers/src/pipeline/query";
 import { GET as getNotebook, DELETE as deleteNotebook } from "../apps/web/src/app/api/notebook/route";
 import { POST as postIngest } from "../apps/web/src/app/api/ingest/route";
 import { GET as getProviders } from "../apps/web/src/app/api/providers/route";
@@ -834,5 +841,193 @@ describe("Next.js API contract, unified ingest, Redis persistence, 300k cap & pu
     expect(elapsedMs).toBeLessThan(1_000);
     expect(router.isCircuitOpen("llm:gemini")).toBe(false);
     expect(await state.delByPrefix(`cache:${sessId}:`)).toBe(0);
+  });
+
+  it("rejects empty and whitespace-only uploads on POST /api/ingest and runUnifiedIngest without storing anything", async () => {
+    const store = new MemoryStateStore();
+    const router = new ProviderRouter({ state: store });
+    globalThis.__inkwellRouter = router;
+
+    const nb = await getNotebook(new Request("http://localhost:3000/api/notebook"));
+    const cookie = cookieFrom(nb);
+    const { session_id: sessId } = (await nb.json()) as { session_id: string };
+
+    for (const payload of [
+      { title: "empty.txt", workspace_id: "default", text: "", source_type: "txt" },
+      { title: "whitespace.txt", workspace_id: "default", text: "   \n\t  ", source_type: "txt" },
+      { title: "empty-pages.pdf", workspace_id: "default", pages: { "1": "  \n " }, page_count: 1, source_type: "pdf" }
+    ]) {
+      const res = await postIngest(
+        new Request("http://localhost:3000/api/ingest", {
+          method: "POST",
+          headers: { cookie, "content-type": "application/json" },
+          body: JSON.stringify(payload)
+        })
+      );
+      expect(res.status).toBe(400);
+      const body = (await res.json()) as { error?: string };
+      expect(body.error).toMatch(/invalid ingest payload/i);
+    }
+
+    const directEmpty = await runUnifiedIngest({
+      router,
+      sessionId: sessId,
+      ip: "127.0.0.1",
+      input: { title: "blank.txt", workspace_id: "default", text: "   \n\t  ", source_type: "txt" }
+    });
+    expect(directEmpty.ok).toBe(false);
+    expect(directEmpty.status).toBe(400);
+    expect(directEmpty.message).toMatch(/No readable text found/i);
+
+    const meta = await store.getSessionMeta(sessId);
+    expect(meta?.documents ?? []).toEqual([]);
+    expect(await store.delByPrefix(`doc:${sessId}:`)).toBe(0);
+  });
+
+  it("removes all multi-part Redis keys and invalidates answer cache (and cache key) on per-document delete", async () => {
+    let llmCalls = 0;
+    const mockGemini: LLMClient = {
+      id: "gemini",
+      model: "gemini-2.5-flash",
+      async *streamChat() {
+        llmCalls += 1;
+        yield {
+          delta: JSON.stringify({
+            found: true,
+            answer: `Answer call #${llmCalls} [1].`,
+            citations: [{ doc: "Kept Note", page: 1 }],
+            visual: null
+          })
+        };
+        yield { done: true, usage: { input_tokens: 50, output_tokens: 15, reasoning_tokens: 0 } };
+      }
+    };
+
+    const store = new MemoryStateStore();
+    globalThis.__inkwellRouter = new ProviderRouter({ state: store, llms: { gemini: mockGemini } });
+
+    const nb = await getNotebook(new Request("http://localhost:3000/api/notebook"));
+    const cookie = cookieFrom(nb);
+    const { session_id: sessId } = (await nb.json()) as { session_id: string };
+
+    // Upload kept doc + large multi-part Devanagari doc (>750 KB JSON -> manifest + :part:0 + :part:1)
+    const keptIng = await postIngest(
+      new Request("http://localhost:3000/api/ingest", {
+        method: "POST",
+        headers: { cookie, "content-type": "application/json" },
+        body: JSON.stringify({
+          title: "Kept Note.txt",
+          workspace_id: "default",
+          page_count: 1,
+          pages: { "1": "Kept note content for verification." },
+          source_type: "txt"
+        })
+      })
+    );
+    expect(keptIng.status).toBe(201);
+    const keptDoc = ((await keptIng.json()) as { document: { id: string; doc_hash: string } }).document;
+
+    const largeText = "क".repeat(295_000);
+    const largeIng = await postIngest(
+      new Request("http://localhost:3000/api/ingest", {
+        method: "POST",
+        headers: { cookie, "content-type": "application/json" },
+        body: JSON.stringify({
+          title: "Large Indic.txt",
+          workspace_id: "default",
+          page_count: 1,
+          pages: { "1": largeText },
+          source_type: "txt"
+        })
+      })
+    );
+    expect(largeIng.status).toBe(201);
+    const largeDoc = ((await largeIng.json()) as { document: { id: string; doc_hash: string } }).document;
+
+    const baseKey = `doc:${sessId}:${largeDoc.id}`;
+    const manifest = await store.getJson<{ parts?: number }>(baseKey);
+    expect(manifest?.parts).toBeGreaterThanOrEqual(2);
+    for (let i = 0; i < (manifest?.parts ?? 0); i++) {
+      expect(await store.getJson(`${baseKey}:part:${i}`)).not.toBeNull();
+    }
+
+    const sessionBefore = (await store.getSessionMeta(sessId))!;
+    const cacheKeyBefore = await buildQueryCacheKey({
+      sessionId: sessId,
+      workspaceId: "default",
+      docIds: [keptDoc.id, largeDoc.id],
+      docHashes: [keptDoc.doc_hash, largeDoc.doc_hash],
+      chunkVersionHash: String(sessionBefore.chunk_version),
+      llm: "gemini-2.5-flash",
+      promptVersion: PROMPT_VERSION,
+      question: "What is in the kept note?"
+    });
+
+    // Populate and hit cache before delete
+    const q1 = await postQuery(
+      new Request("http://localhost:3000/api/query", {
+        method: "POST",
+        headers: { cookie, "content-type": "application/json" },
+        body: JSON.stringify({ q: "What is in the kept note?", workspace: "default" })
+      })
+    );
+    expect(await q1.text()).toContain('"cache_hit":false');
+    expect(await store.getJson(cacheKeyBefore)).not.toBeNull();
+
+    const q2 = await postQuery(
+      new Request("http://localhost:3000/api/query", {
+        method: "POST",
+        headers: { cookie, "content-type": "application/json" },
+        body: JSON.stringify({ q: "What is in the kept note?", workspace: "default" })
+      })
+    );
+    expect(await q2.text()).toContain('"cache_hit":true');
+    expect(llmCalls).toBe(1);
+
+    // Per-document delete of the multi-part document
+    const delRes = await deleteNotebook(
+      new Request(`http://localhost:3000/api/notebook?doc_id=${encodeURIComponent(largeDoc.id)}`, {
+        method: "DELETE",
+        headers: { cookie }
+      })
+    );
+    expect(delRes.status).toBe(204);
+
+    // Base key and every part key of deleted doc are removed; kept doc remains intact
+    expect(await store.getJson(baseKey)).toBeNull();
+    for (let i = 0; i < (manifest?.parts ?? 0); i++) {
+      expect(await store.getJson(`${baseKey}:part:${i}`)).toBeNull();
+    }
+    expect(await store.delByPrefix(`${baseKey}`)).toBe(0);
+    expect(await store.getDocumentContent(sessId, keptDoc.id)).not.toBeNull();
+
+    // Old cache key was deleted and the computed cache key changed
+    expect(await store.getJson(cacheKeyBefore)).toBeNull();
+    expect(await store.delByPrefix(`cache:${sessId}:`)).toBe(0);
+
+    const sessionAfter = (await store.getSessionMeta(sessId))!;
+    const cacheKeyAfter = await buildQueryCacheKey({
+      sessionId: sessId,
+      workspaceId: "default",
+      docIds: [keptDoc.id],
+      docHashes: [keptDoc.doc_hash],
+      chunkVersionHash: String(sessionAfter.chunk_version),
+      llm: "gemini-2.5-flash",
+      promptVersion: PROMPT_VERSION,
+      question: "What is in the kept note?"
+    });
+    expect(cacheKeyAfter).not.toBe(cacheKeyBefore);
+
+    // Next query recomputes (cache miss) and writes under the new cache key
+    const q3 = await postQuery(
+      new Request("http://localhost:3000/api/query", {
+        method: "POST",
+        headers: { cookie, "content-type": "application/json" },
+        body: JSON.stringify({ q: "What is in the kept note?", workspace: "default" })
+      })
+    );
+    expect(await q3.text()).toContain('"cache_hit":false');
+    expect(llmCalls).toBe(2);
+    expect(await store.getJson(cacheKeyAfter)).not.toBeNull();
   });
 });
