@@ -147,11 +147,14 @@ export async function prepareRequest(
     setCookieHeader = buildSessionCookie(signed, ttlSec, isHttpsRequest(req));
   }
 
+  const rawRealIp = req.headers.get("x-real-ip")?.trim();
+  const ip = rawRealIp || (isVercelRuntime() ? extractClientIp(req.headers) : `local:${sessionId}`);
+
   return {
     ok: true,
     ctx: {
       sessionId,
-      ip: extractClientIp(req.headers),
+      ip,
       countryCode,
       isNewSession,
       setCookieHeader,

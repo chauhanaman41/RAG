@@ -590,4 +590,124 @@ describe("Next.js API contract, unified ingest, Redis persistence, 300k cap & pu
     const nbBJson = (await nbB.json()) as { documents: unknown[] };
     expect(nbBJson.documents.length).toBe(0);
   });
+
+  it("enforces W10 rate limits with explicit retry wait times while isolating non-Vercel local sessions without x-real-ip", async () => {
+    // 1. Same Vercel client IP hits 429 on 11th unique upload with explicit retry wait duration in message
+    vi.stubEnv("VERCEL", "1");
+    vi.stubEnv("UPSTASH_REDIS_REST_URL", "https://mock.upstash.io");
+    vi.stubEnv("UPSTASH_REDIS_REST_TOKEN", "mock-upstash-token-for-test");
+    vi.stubEnv("SESSION_SECRET", "test-session-secret-32chars-minimum");
+
+    const store = new MemoryStateStore();
+    const persistent = {
+      reserve: store.reserve.bind(store),
+      refund: store.refund.bind(store),
+      getInt: store.getInt.bind(store),
+      incrBy: store.incrBy.bind(store),
+      getJson: store.getJson.bind(store),
+      setJson: store.setJson.bind(store),
+      setNx: store.setNx.bind(store),
+      del: store.del.bind(store),
+      delByPrefix: store.delByPrefix.bind(store),
+      checkSlidingWindow: store.checkSlidingWindow.bind(store),
+      recordRollingTokens: store.recordRollingTokens.bind(store),
+      touchSession: store.touchSession.bind(store),
+      getSessionMeta: store.getSessionMeta.bind(store),
+      saveSessionMeta: store.saveSessionMeta.bind(store),
+      deleteSessionMeta: store.deleteSessionMeta.bind(store),
+      saveDocumentContent: store.saveDocumentContent.bind(store),
+      getDocumentContent: store.getDocumentContent.bind(store),
+      deleteDocumentContent: store.deleteDocumentContent.bind(store),
+      listSessionIds: store.listSessionIds.bind(store)
+    };
+    globalThis.__inkwellRouter = new ProviderRouter({ state: persistent });
+
+    const s1 = await getNotebook(new Request("http://localhost:3000/api/notebook"));
+    const cookie1 = cookieFrom(s1);
+    for (let i = 1; i <= 10; i++) {
+      const okRes = await postIngest(
+        new Request("http://localhost:3000/api/ingest", {
+          method: "POST",
+          headers: { cookie: cookie1, "content-type": "application/json", "x-real-ip": "203.0.113.10" },
+          body: JSON.stringify({
+            title: `doc_${i}.txt`,
+            workspace_id: "default",
+            text: `Unique document payload number ${i}.`
+          })
+        })
+      );
+      expect(okRes.status).toBe(201);
+    }
+
+    // Different session cookie, SAME x-real-ip on Vercel must still be rate-limited (429 with retry wait time)
+    const s2 = await getNotebook(new Request("http://localhost:3000/api/notebook"));
+    const cookie2 = cookieFrom(s2);
+    const blockedRes = await postIngest(
+      new Request("http://localhost:3000/api/ingest", {
+        method: "POST",
+        headers: { cookie: cookie2, "content-type": "application/json", "x-real-ip": "203.0.113.10" },
+        body: JSON.stringify({
+          title: "doc_11.txt",
+          workspace_id: "default",
+          text: "Unique document payload number 11."
+        })
+      })
+    );
+    expect(blockedRes.status).toBe(429);
+    const blockedJson = (await blockedRes.json()) as { message?: string; error?: string };
+    const blockedMsg = blockedJson.message || blockedJson.error || "";
+    expect(blockedMsg).toMatch(/try again in ~?\d+\s*(second|minute)/i);
+
+    // 2. Query rate limit (10/min) also includes explicit retry-after seconds
+    for (let i = 1; i <= 10; i++) {
+      const qOk = await postQuery(
+        new Request("http://localhost:3000/api/query", {
+          method: "POST",
+          headers: { cookie: cookie1, "content-type": "application/json", "x-real-ip": "203.0.113.10" },
+          body: JSON.stringify({ q: "List documents", workspace: "default" })
+        })
+      );
+      await qOk.text();
+    }
+    const qBlocked = await postQuery(
+      new Request("http://localhost:3000/api/query", {
+        method: "POST",
+        headers: { cookie: cookie1, "content-type": "application/json", "x-real-ip": "203.0.113.10" },
+        body: JSON.stringify({ q: "List documents", workspace: "default" })
+      })
+    );
+    const qSse = await qBlocked.text();
+    expect(qSse).toContain("RATE_LIMITED");
+    expect(qSse).toMatch(/try again in ~?\d+\s*second/i);
+
+    // 3. Non-VERCEL local sessions without x-real-ip (like repeated Playwright E2E runs) do not poison each other
+    vi.stubEnv("VERCEL", "");
+    const localState = new MemoryStateStore();
+    globalThis.__inkwellRouter = new ProviderRouter({ state: localState });
+
+    const localA = cookieFrom(await getNotebook(new Request("http://localhost:3000/api/notebook")));
+    for (let i = 1; i <= 8; i++) {
+      const r = await postIngest(
+        new Request("http://localhost:3000/api/ingest", {
+          method: "POST",
+          headers: { cookie: localA, "content-type": "application/json" },
+          body: JSON.stringify({ title: `e2e_a_${i}.txt`, workspace_id: "default", text: `Run A ${i}` })
+        })
+      );
+      expect(r.status).toBe(201);
+    }
+
+    const localB = cookieFrom(await getNotebook(new Request("http://localhost:3000/api/notebook")));
+    for (let i = 1; i <= 8; i++) {
+      const r = await postIngest(
+        new Request("http://localhost:3000/api/ingest", {
+          method: "POST",
+          headers: { cookie: localB, "content-type": "application/json" },
+          body: JSON.stringify({ title: `e2e_b_${i}.txt`, workspace_id: "default", text: `Run B ${i}` })
+        })
+      );
+      expect(r.status).toBe(201);
+    }
+    expect(store).toBeDefined();
+  });
 });

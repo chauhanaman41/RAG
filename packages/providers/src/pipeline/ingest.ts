@@ -175,6 +175,17 @@ export async function runUnifiedIngest(params: {
     };
   }
 
+  if (session.documents.length >= cfg.session_advisory.max_files) {
+    return {
+      ok: false,
+      status: 413,
+      deduplicated: false,
+      message: `File limit reached (${cfg.session_advisory.max_files} files per session). Delete an existing document first.`,
+      workspace_chars: currentWsChars,
+      max_workspace_chars: maxChars
+    };
+  }
+
   // Per-IP burst check (protect free Redis writes)
   const burst = await router.state.checkSlidingWindow(
     `burst:docs:${ip}`,
@@ -182,11 +193,14 @@ export async function runUnifiedIngest(params: {
     3600
   );
   if (!burst.allowed) {
+    const waitSec = burst.retryAfterSeconds ?? 3600;
+    const waitText =
+      waitSec >= 60 ? `~${Math.ceil(waitSec / 60)} minute(s)` : `${waitSec} seconds`;
     return {
       ok: false,
       status: 429,
       deduplicated: false,
-      message: "Document upload rate limit reached (10 documents/hour). Please wait before uploading more.",
+      message: `Document upload rate limit reached (${cfg.per_ip.docs_per_hr} documents/hour). Please try again in ${waitText}.`,
       workspace_chars: currentWsChars,
       max_workspace_chars: maxChars
     };

@@ -600,10 +600,11 @@ export async function* runQueryPipeline(params: {
 
   const burst = await router.state.checkSlidingWindow(`burst:q:${ip}`, limits.per_ip.queries_per_min, 60);
   if (!burst.allowed) {
+    const waitSec = burst.retryAfterSeconds ?? 60;
     yield {
       type: "error",
       code: "RATE_LIMITED",
-      message: "Query rate limit reached (10 queries/min). Please wait a moment.",
+      message: `Query rate limit reached (${limits.per_ip.queries_per_min} queries/min). Please try again in ~${waitSec} seconds.`,
       retryable: true
     };
     return;

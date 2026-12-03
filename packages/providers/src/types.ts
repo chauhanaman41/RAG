@@ -63,7 +63,7 @@ export interface StateStore {
     key: string,
     limit: number,
     windowSeconds: number
-  ): Promise<{ allowed: boolean; count: number }>;
+  ): Promise<{ allowed: boolean; count: number; retryAfterSeconds?: number }>;
   recordRollingTokens(
     key: string,
     tokens: number,

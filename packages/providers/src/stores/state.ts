@@ -247,14 +247,20 @@ export class MemoryStateStore implements StateStore {
     key: string,
     limit: number,
     windowSeconds: number
-  ): Promise<{ allowed: boolean; count: number }> {
-    const cutoff = this.now() - windowSeconds * 1000;
+  ): Promise<{ allowed: boolean; count: number; retryAfterSeconds?: number }> {
+    const now = this.now();
+    const cutoff = now - windowSeconds * 1000;
     const list = (this.sliding.get(key) ?? []).filter((t) => t > cutoff);
     if (list.length >= limit) {
       this.sliding.set(key, list);
-      return { allowed: false, count: list.length };
+      const oldest = list[0];
+      const retryAfterSeconds =
+        oldest !== undefined
+          ? Math.max(1, Math.ceil((oldest + windowSeconds * 1000 - now) / 1000))
+          : windowSeconds;
+      return { allowed: false, count: list.length, retryAfterSeconds };
     }
-    list.push(this.now());
+    list.push(now);
     this.sliding.set(key, list);
     return { allowed: true, count: list.length };
   }
@@ -512,12 +518,19 @@ export class UpstashStateStore implements StateStore {
     key: string,
     limit: number,
     windowSeconds: number
-  ): Promise<{ allowed: boolean; count: number }> {
+  ): Promise<{ allowed: boolean; count: number; retryAfterSeconds?: number }> {
     const now = Date.now();
     const cutoff = now - windowSeconds * 1000;
     await this.cmd(["ZREMRANGEBYSCORE", key, "-inf", cutoff]);
     const count = await this.cmd<number>(["ZCARD", key]);
-    if (count >= limit) return { allowed: false, count };
+    if (count >= limit) {
+      const oldest = await this.cmd<string[]>(["ZRANGE", key, 0, 0, "WITHSCORES"]);
+      const oldestMs = oldest.length >= 2 ? Number(oldest[1]) : NaN;
+      const retryAfterSeconds = Number.isFinite(oldestMs)
+        ? Math.max(1, Math.ceil((oldestMs + windowSeconds * 1000 - now) / 1000))
+        : windowSeconds;
+      return { allowed: false, count, retryAfterSeconds };
+    }
     await this.cmd(["ZADD", key, now, `${now}-${Math.random().toString(36).slice(2, 8)}`]);
     await this.cmd(["EXPIRE", key, windowSeconds + 10]);
     return { allowed: true, count: count + 1 };
