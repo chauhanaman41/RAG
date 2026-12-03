@@ -312,7 +312,8 @@ describe("@inkwell/core", () => {
   });
 
   it("returns configured model max tokens and scrubs URLs and tokens from errors", () => {
-    expect(getModelMaxTokens("gemini-3.5-flash-lite")).toBe(2048);
+    expect(getModelMaxTokens("gemini-3.5-flash-lite")).toBe(8192);
+    expect(getModelMaxTokens("gemini-2.5-flash")).toBe(8192);
     expect(getModelMaxTokens("unknown-model", 1024)).toBe(1024);
 
     const safe = sanitizeErrorMessage(new Error("Request to https://example.com/secret?k=1 failed"));

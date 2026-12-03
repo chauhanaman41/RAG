@@ -4,6 +4,7 @@ import {
   findBestSpan,
   GEO_BLOCK_MESSAGE,
   getConfig,
+  getModelMaxTokens,
   isBlockedCountry,
   parseStructuredAnswerJson,
   sanitizeErrorMessage,
@@ -23,10 +24,17 @@ const GROQ_CONTEXT_CHAR_LIMIT = 18_000;
 const GEMINI_CONTEXT_CHAR_LIMIT = 300_000;
 
 class InvalidJsonResponseError extends Error {
-  constructor(message = "Model returned invalid JSON after retry") {
+  readonly truncated: boolean;
+  constructor(truncated = false, message = "Model returned invalid JSON after retry") {
     super(message);
     this.name = "InvalidJsonResponseError";
+    this.truncated = truncated;
   }
+}
+
+function looksTruncatedJson(raw: string): boolean {
+  const trimmed = raw.trim();
+  return trimmed.startsWith("{") && !trimmed.endsWith("}") && /"(?:found|answer)"\s*:/.test(trimmed);
 }
 
 function getHttpStatus(err: unknown): number | undefined {
@@ -271,43 +279,50 @@ async function runStructuredJsonCall(
   const collectOnce = async (messages: Array<{ role: "user" | "assistant"; content: string }>) => {
     callsUsed += 1;
     let raw = "";
+    let finishReason: string | undefined;
+    const maxTokens = getModelMaxTokens(llm.model, llm.id === "gemini" ? 8192 : 2048);
     for await (const chunk of llm.streamChat({
       system: systemPrompt,
       messages,
-      maxTokens: 2048,
+      maxTokens,
       temperature: 0.1,
       jsonMode: true
     })) {
       if (chunk.delta) raw += chunk.delta;
+      if (chunk.finishReason) finishReason = chunk.finishReason;
       if (chunk.usage) {
         usages.push({ ...chunk.usage, provider: llm.id, model: llm.model, neurons_used: 0 });
       }
     }
-    return raw;
+    return { raw, finishReason };
   };
 
-  const raw1 = await collectOnce([{ role: "user", content: userPrompt }]);
-  const parsed1 = parseStructuredAnswerJson(raw1);
+  const first = await collectOnce([{ role: "user", content: userPrompt }]);
+  const firstHitLimit = first.finishReason === "MAX_TOKENS" || first.finishReason === "length";
+  const parsed1 = firstHitLimit ? null : parseStructuredAnswerJson(first.raw);
   if (parsed1) {
     return { parsed: parsed1, callsUsed, usages };
   }
 
-  // Malformed JSON: retry once with explicit schema correction
-  const raw2 = await collectOnce([
+  // Malformed or truncated JSON: retry once with explicit correction
+  const retryInstruction = firstHitLimit || looksTruncatedJson(first.raw)
+    ? 'Your previous response was cut off at the output length limit before finishing valid JSON. Respond more concisely so the complete JSON fits: {"found": boolean, "answer": string, "citations": [{"doc": string, "page": number}], "visual": null}'
+    : 'Your previous response was invalid JSON. Output strictly valid JSON with no extra text: {"found": boolean, "answer": string, "citations": [{"doc": string, "page": number}], "visual": null}';
+
+  const second = await collectOnce([
     { role: "user", content: userPrompt },
-    { role: "assistant", content: raw1.slice(0, 600) || "{}" },
-    {
-      role: "user",
-      content:
-        'Your previous response was invalid JSON. Output strictly valid JSON with no extra text: {"found": boolean, "answer": string, "citations": [{"doc": string, "page": number}], "visual": null}'
-    }
+    { role: "assistant", content: first.raw.slice(0, 600) || "{}" },
+    { role: "user", content: retryInstruction }
   ]);
-  const parsed2 = parseStructuredAnswerJson(raw2);
+  const secondHitLimit = second.finishReason === "MAX_TOKENS" || second.finishReason === "length";
+  const parsed2 = secondHitLimit ? null : parseStructuredAnswerJson(second.raw);
   if (parsed2) {
     return { parsed: parsed2, callsUsed, usages };
   }
 
-  throw new InvalidJsonResponseError();
+  const truncated =
+    firstHitLimit || secondHitLimit || looksTruncatedJson(first.raw) || looksTruncatedJson(second.raw);
+  throw new InvalidJsonResponseError(truncated);
 }
 
 function verifyCitations(
@@ -603,8 +618,10 @@ export async function* runQueryPipeline(params: {
         yield { type: "stage.end", stage: "generate", ms: Date.now() - genStart, ts: Date.now() };
         yield {
           type: "error",
-          code: "INVALID_JSON",
-          message: "The model returned invalid JSON after retry. Please try again.",
+          code: err.truncated ? "OUTPUT_TRUNCATED" : "INVALID_JSON",
+          message: err.truncated
+            ? "The answer exceeded the output length limit before completing valid JSON. Please ask a narrower question."
+            : "The model returned invalid JSON after retry. Please try again.",
           retryable: true
         };
         return;
@@ -655,8 +672,10 @@ export async function* runQueryPipeline(params: {
           yield { type: "stage.end", stage: "generate", ms: Date.now() - genStart, ts: Date.now() };
           yield {
             type: "error",
-            code: "INVALID_JSON",
-            message: "The fallback model returned invalid JSON after retry. Please try again.",
+            code: err.truncated ? "OUTPUT_TRUNCATED" : "INVALID_JSON",
+            message: err.truncated
+              ? "The fallback answer exceeded the output length limit before completing valid JSON. Please ask a narrower question."
+              : "The fallback model returned invalid JSON after retry. Please try again.",
             retryable: true
           };
           return;

@@ -760,4 +760,57 @@ describe("Milestone 3-4: Unified ingest, Redis persistence, grounded JSON answer
     expect(banner2).toMatch(/3/);
     expect(capturedPrompt2).toContain('page="1"');
   });
+
+  it("uses config-driven 8192 maxOutputTokens for Gemini and handles MAX_TOKENS / truncated JSON cleanly", async () => {
+    let seenMaxTokens = 0;
+    const capMockLlm: LLMClient = {
+      id: "gemini",
+      model: "gemini-2.5-flash",
+      async *streamChat(opts) {
+        seenMaxTokens = opts.maxTokens;
+        yield { delta: '{"found":true,"answer":"Full detailed summary spanning pages [1].","citations":[{"doc":"Book.pdf","page":1}],"visual":null}' };
+        yield { done: true, usage: { input_tokens: 500, output_tokens: 400, reasoning_tokens: 0 } };
+      }
+    };
+
+    const r1 = new ProviderRouter({ llms: { gemini: capMockLlm } });
+    await runUnifiedIngest({
+      router: r1,
+      sessionId: "sess_8192",
+      ip: "127.0.0.1",
+      input: { title: "Book.pdf", workspace_id: "default", text: "Chapter 1 content.", page_count: 1, pages: { "1": "Chapter 1 content." }, source_type: "pdf" }
+    });
+    const evs1 = await collectQuery(r1, "Summarize the whole document in detail", "sess_8192");
+    expect(seenMaxTokens).toBe(8192);
+    expect(evs1.filter((e) => e.type === "answer.delta").map((e) => e.delta).join("")).toContain("Full detailed summary");
+
+    // Truncated JSON / MAX_TOKENS twice -> must retry once, then return clear truncation error with zero broken answer
+    let truncAttempts = 0;
+    const truncatedLlm: LLMClient = {
+      id: "gemini",
+      model: "gemini-2.5-flash",
+      async *streamChat() {
+        truncAttempts += 1;
+        yield { delta: '{"found":true,"answer":"Half-written long answer that gets cut off mid-sentence' };
+        yield {
+          done: true,
+          finishReason: "MAX_TOKENS",
+          usage: { input_tokens: 500, output_tokens: 8192, reasoning_tokens: 0 }
+        } as never;
+      }
+    };
+    const r2 = new ProviderRouter({ llms: { gemini: truncatedLlm } });
+    await runUnifiedIngest({
+      router: r2,
+      sessionId: "sess_trunc_json",
+      ip: "127.0.0.1",
+      input: { title: "Book.pdf", workspace_id: "default", text: "Long detailed guide.", page_count: 1, pages: { "1": "Long detailed guide." }, source_type: "pdf" }
+    });
+    const evs2 = await collectQuery(r2, "List every topic covered", "sess_trunc_json");
+    const errEv2 = evs2.find((e) => e.type === "error");
+    expect(truncAttempts).toBe(2);
+    expect(errEv2 && errEv2.type === "error" ? errEv2.code : "").toBe("OUTPUT_TRUNCATED");
+    expect(errEv2 && errEv2.type === "error" ? errEv2.message.toLowerCase() : "").toContain("output length limit");
+    expect(evs2.filter((e) => e.type === "answer.delta").length).toBe(0);
+  });
 });

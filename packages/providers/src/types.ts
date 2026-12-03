@@ -101,6 +101,7 @@ export interface LLMChatRequest {
 export interface LLMStreamChunk {
   delta?: string;
   done?: boolean;
+  finishReason?: string;
   usage?: {
     input_tokens: number;
     output_tokens: number;
