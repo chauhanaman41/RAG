@@ -1,8 +1,8 @@
 import fs from "node:fs";
 import path from "node:path";
 import { beforeEach, describe, expect, it } from "vitest";
-import { MAX_WORKSPACE_CHARS, sanitizeErrorMessage, sha256Hex } from "@inkwell/core";
-import { MemoryStateStore, ProviderRouter } from "@inkwell/providers";
+import { MAX_WORKSPACE_CHARS, sanitizeErrorMessage, sha256Hex, type SSEEvent } from "@inkwell/core";
+import { MemoryStateStore, ProviderRouter, type LLMClient } from "@inkwell/providers";
 import { GET as getNotebook, DELETE as deleteNotebook } from "../apps/web/src/app/api/notebook/route";
 import { POST as postIngest } from "../apps/web/src/app/api/ingest/route";
 import { GET as getProviders } from "../apps/web/src/app/api/providers/route";
@@ -298,5 +298,204 @@ describe("Next.js API contract, unified ingest, Redis persistence, 300k cap & pu
 
     const envExample = fs.readFileSync(path.resolve(process.cwd(), ".env.example"), "utf8");
     expect(envExample).not.toMatch(/cfut_|gsk_|AQ\.|gQAAA|eyJhbGci/);
+  });
+
+  it("enforces W5 cache lifecycle across ask, hit, delete/re-upload, second doc, Delete my data, and session isolation", async () => {
+    let llmCalls = 0;
+    const mockGemini: LLMClient = {
+      id: "gemini",
+      model: "gemini-2.5-flash",
+      async *streamChat(opts) {
+        llmCalls += 1;
+        const prompt = [...opts.messages].reverse().find((m) => m.role === "user")?.content ?? "";
+        const uptimeMatch = prompt.match(/(\d+\.\d+%)/);
+        const pct = uptimeMatch ? uptimeMatch[1] : "unknown";
+        const hasBattery = prompt.includes("Battery Report");
+        const titleMatch = prompt.match(/<document title="([^"]+)"/);
+        const docTitle = titleMatch ? titleMatch[1] : "Solar Study";
+        yield {
+          delta: JSON.stringify({
+            found: true,
+            answer: `Reported ${pct}${hasBattery ? " with battery data" : ""} [1].`,
+            citations: [{ doc: docTitle, page: 1 }],
+            visual: null
+          })
+        };
+        yield {
+          done: true,
+          usage: { input_tokens: 100, output_tokens: 20, reasoning_tokens: 0 }
+        };
+      }
+    };
+
+    const state = new MemoryStateStore();
+    globalThis.__inkwellRouter = new ProviderRouter({
+      state,
+      llms: { gemini: mockGemini }
+    });
+
+    const parseSse = (raw: string): SSEEvent[] =>
+      raw
+        .split("\n")
+        .filter((line) => line.startsWith("data: "))
+        .map((line) => JSON.parse(line.slice(6)) as SSEEvent);
+
+    const ask = async (cookie: string, q: string) => {
+      const res = await postQuery(
+        new Request("http://localhost:3000/api/query", {
+          method: "POST",
+          headers: { cookie, "content-type": "application/json" },
+          body: JSON.stringify({ q, workspace: "default" })
+        })
+      );
+      expect(res.status).toBe(200);
+      const events = parseSse(await res.text());
+      const done = events.find((e) => e.type === "done");
+      const answer = events
+        .filter((e): e is Extract<SSEEvent, { type: "answer.delta" }> => e.type === "answer.delta")
+        .map((e) => e.delta)
+        .join("");
+      return { events, done: done?.type === "done" ? done : null, answer };
+    };
+
+    // Session A setup
+    const nbA = await getNotebook(new Request("http://localhost:3000/api/notebook"));
+    const cookieA = cookieFrom(nbA);
+    const { session_id: sessIdA } = (await nbA.json()) as { session_id: string };
+
+    const ing1 = await postIngest(
+      new Request("http://localhost:3000/api/ingest", {
+        method: "POST",
+        headers: { cookie: cookieA, "content-type": "application/json" },
+        body: JSON.stringify({
+          title: "Solar Study.pdf",
+          workspace_id: "default",
+          page_count: 1,
+          pages: { "1": "Solar microgrids achieved 99.4% uptime." },
+          source_type: "pdf"
+        })
+      })
+    );
+    expect(ing1.status).toBe(201);
+    const doc1Id = ((await ing1.json()) as { document: { id: string } }).document.id;
+
+    // 1. First ask -> miss (calls = 1)
+    const r1 = await ask(cookieA, "What uptime did solar achieve?");
+    expect(r1.done?.cache_hit).toBe(false);
+    expect(r1.answer).toContain("99.4%");
+    expect(llmCalls).toBe(1);
+
+    // 2. Repeat ask -> hit (calls still 1)
+    const r2 = await ask(cookieA, "  what  uptime did solar achieve? ");
+    expect(r2.done?.cache_hit).toBe(true);
+    expect(r2.answer).toContain("99.4%");
+    expect(llmCalls).toBe(1);
+
+    // 3. Delete doc -> re-upload modified content with same title -> miss & recomputes (calls = 2)
+    const delDoc = await deleteNotebook(
+      new Request(`http://localhost:3000/api/notebook?doc_id=${encodeURIComponent(doc1Id)}`, {
+        method: "DELETE",
+        headers: { cookie: cookieA }
+      })
+    );
+    expect(delDoc.status).toBe(204);
+
+    const ing1b = await postIngest(
+      new Request("http://localhost:3000/api/ingest", {
+        method: "POST",
+        headers: { cookie: cookieA, "content-type": "application/json" },
+        body: JSON.stringify({
+          title: "Solar Study.pdf",
+          workspace_id: "default",
+          page_count: 1,
+          pages: { "1": "Solar microgrids achieved 97.1% uptime." },
+          source_type: "pdf"
+        })
+      })
+    );
+    expect(ing1b.status).toBe(201);
+
+    const r3 = await ask(cookieA, "What uptime did solar achieve?");
+    expect(r3.done?.cache_hit).toBe(false);
+    expect(r3.answer).toContain("97.1%");
+    expect(llmCalls).toBe(2);
+
+    // 4. Repeat ask on updated doc -> hit (calls still 2)
+    const r4 = await ask(cookieA, "What uptime did solar achieve?");
+    expect(r4.done?.cache_hit).toBe(true);
+    expect(llmCalls).toBe(2);
+
+    // 5. Add a 2nd doc -> cache miss & recomputes with both docs (calls = 3)
+    const ing2 = await postIngest(
+      new Request("http://localhost:3000/api/ingest", {
+        method: "POST",
+        headers: { cookie: cookieA, "content-type": "application/json" },
+        body: JSON.stringify({
+          title: "Battery Report.pdf",
+          workspace_id: "default",
+          page_count: 1,
+          pages: { "1": "Storage banks held 95.0% capacity." },
+          source_type: "pdf"
+        })
+      })
+    );
+    expect(ing2.status).toBe(201);
+
+    const r5 = await ask(cookieA, "What uptime did solar achieve?");
+    expect(r5.done?.cache_hit).toBe(false);
+    expect(r5.answer).toContain("with battery data");
+    expect(llmCalls).toBe(3);
+
+    // 6. Second session cookie with identical docs & question -> must NOT hit Session A's cache (calls = 4)
+    const nbB = await getNotebook(new Request("http://localhost:3000/api/notebook"));
+    const cookieB = cookieFrom(nbB);
+    expect(cookieB).not.toBe(cookieA);
+
+    await postIngest(
+      new Request("http://localhost:3000/api/ingest", {
+        method: "POST",
+        headers: { cookie: cookieB, "content-type": "application/json" },
+        body: JSON.stringify({
+          title: "Solar Study.pdf",
+          workspace_id: "default",
+          page_count: 1,
+          pages: { "1": "Solar microgrids achieved 97.1% uptime." },
+          source_type: "pdf"
+        })
+      })
+    );
+    await postIngest(
+      new Request("http://localhost:3000/api/ingest", {
+        method: "POST",
+        headers: { cookie: cookieB, "content-type": "application/json" },
+        body: JSON.stringify({
+          title: "Battery Report.pdf",
+          workspace_id: "default",
+          page_count: 1,
+          pages: { "1": "Storage banks held 95.0% capacity." },
+          source_type: "pdf"
+        })
+      })
+    );
+    const rB = await ask(cookieB, "What uptime did solar achieve?");
+    expect(rB.done?.cache_hit).toBe(false);
+    expect(llmCalls).toBe(4);
+
+    // 7. "Delete my data" clears session metadata, docs, and all Session A cache keys
+    const wipeA = await deleteNotebook(
+      new Request("http://localhost:3000/api/notebook", {
+        method: "DELETE",
+        headers: { cookie: cookieA }
+      })
+    );
+    expect(wipeA.status).toBe(204);
+    expect(await state.getSessionMeta(sessIdA)).toBeNull();
+    // Re-checking empty ask with old cookie creates fresh empty session (0 docs, 0 LLM calls)
+    const rAfterWipe = await ask(cookieA, "What uptime did solar achieve?");
+    expect(rAfterWipe.done?.answerable).toBe("no");
+    expect(rAfterWipe.done?.cache_hit).toBe(false);
+    expect(llmCalls).toBe(4);
+    // And deleting Session A's cache prefix removes 0 remaining keys (already wiped)
+    expect(await state.delByPrefix(`cache:${sessIdA}:`)).toBe(0);
   });
 });

@@ -119,23 +119,31 @@ describe("@inkwell/core", () => {
     expect(extractCitedSentences(parsed.markdown).length).toBe(2);
   });
 
-  it("isolates exact-hash cache keys across session, workspace, docs, llm, and question", async () => {
+  it("isolates exact-hash cache keys across session, workspace, sorted doc hashes, llm, promptVersion, and question", async () => {
     const base = {
       sessionId: "s1",
       workspaceId: "default",
       docIds: ["d1"],
+      docHashes: ["hash_b", "hash_a"],
       chunkVersionHash: "1",
       llm: "gemini-2.5-flash",
+      promptVersion: "v1",
       question: "What is the SLA?"
     };
     const k1 = await buildQueryCacheKey(base);
+    const kSorted = await buildQueryCacheKey({ ...base, docHashes: ["hash_a", "hash_b"] });
     const kNorm = await buildQueryCacheKey({ ...base, question: "  what  is the  SLA? " });
     const kLlm = await buildQueryCacheKey({ ...base, llm: "openai/gpt-oss-120b" });
     const kWs = await buildQueryCacheKey({ ...base, workspaceId: "ws2" });
+    const kPrompt = await buildQueryCacheKey({ ...base, promptVersion: "v2" });
+    const kDocs = await buildQueryCacheKey({ ...base, docHashes: ["hash_a", "hash_c"] });
 
+    expect(k1).toBe(kSorted);
     expect(k1).toBe(kNorm);
     expect(k1).not.toBe(kLlm);
     expect(k1).not.toBe(kWs);
+    expect(k1).not.toBe(kPrompt);
+    expect(k1).not.toBe(kDocs);
   });
 
   it("enforces EEA/UK/CH geo-block, CSRF origin checks, and HMAC cookies", async () => {

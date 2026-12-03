@@ -126,6 +126,7 @@ export async function PATCH(req: Request) {
     ws.updated_at = new Date().toISOString();
     session.chunk_version += 1;
     await ctx.router.state.saveSessionMeta(session);
+    await ctx.router.state.delByPrefix(`cache:${ctx.sessionId}:`);
     return withSessionCookie(NextResponse.json({ attached_doc_id: targetDocId, workspace: ws }), ctx);
   }
 
@@ -146,6 +147,7 @@ export async function PATCH(req: Request) {
     ws.updated_at = new Date().toISOString();
     session.chunk_version += 1;
     await ctx.router.state.saveSessionMeta(session);
+    await ctx.router.state.delByPrefix(`cache:${ctx.sessionId}:`);
     return withSessionCookie(NextResponse.json({ detached: 1, deleted, workspace: ws }), ctx);
   }
 

@@ -157,6 +157,19 @@ function buildSystemPrompt(): string {
   ].join("\n");
 }
 
+function hashPromptString(text: string): string {
+  let h1 = 0x811c9dc5;
+  let h2 = 0x9e3779b9;
+  for (let i = 0; i < text.length; i++) {
+    const code = text.charCodeAt(i);
+    h1 = Math.imul(h1 ^ code, 0x01000193) >>> 0;
+    h2 = Math.imul(h2 ^ (code + i), 0x85ebca6b) >>> 0;
+  }
+  return `pv-${h1.toString(16).padStart(8, "0")}${h2.toString(16).padStart(8, "0")}`;
+}
+
+export const PROMPT_VERSION = hashPromptString(buildSystemPrompt());
+
 function computeGeminiOverheadChars(
   docs: LoadedWorkspaceDoc[],
   question: string
@@ -553,8 +566,10 @@ export async function* runQueryPipeline(params: {
     sessionId,
     workspaceId,
     docIds: loadedDocs.map((d) => d.content.id),
+    docHashes: loadedDocs.map((d) => d.content.doc_hash),
     chunkVersionHash: String(session?.chunk_version ?? 1),
     llm: primaryModel,
+    promptVersion: PROMPT_VERSION,
     question: request.q
   });
 

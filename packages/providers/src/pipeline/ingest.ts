@@ -144,6 +144,7 @@ export async function runUnifiedIngest(params: {
     workspace.updated_at = new Date().toISOString();
     session.chunk_version += 1;
     await router.state.saveSessionMeta(session);
+    await router.state.delByPrefix(`cache:${sessionId}:`);
 
     return {
       ok: true,
@@ -226,6 +227,7 @@ export async function runUnifiedIngest(params: {
   workspace.updated_at = now;
   session.chunk_version += 1;
   await router.state.saveSessionMeta(session);
+  await router.state.delByPrefix(`cache:${sessionId}:`);
 
   console.info(
     JSON.stringify({
