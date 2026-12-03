@@ -1,8 +1,31 @@
 import fs from "node:fs";
 import path from "node:path";
 import { describe, expect, it } from "vitest";
+import * as pdfjs from "pdfjs-dist/legacy/build/pdf.mjs";
 import { ProviderRouter, runQueryPipeline, runUnifiedIngest, type LLMClient } from "@inkwell/providers";
 import { classifyPdfError, parseBrowserFile } from "@/lib/file-parser";
+
+function buildMinimalEncryptedPdfBuffer(): Uint8Array {
+  const objs = [
+    "1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n",
+    "2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n",
+    "3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] >>\nendobj\n",
+    "4 0 obj\n<< /Filter /Standard /V 1 /R 2 /Length 40 /O <0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF> /U <0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF> /P -4 >>\nendobj\n"
+  ];
+  let body = "%PDF-1.4\n";
+  const offsets = [0];
+  for (const o of objs) {
+    offsets.push(Buffer.byteLength(body, "utf8"));
+    body += o;
+  }
+  const xrefStart = Buffer.byteLength(body, "utf8");
+  body += `xref\n0 ${objs.length + 1}\n0000000000 65535 f \n`;
+  for (let i = 1; i <= objs.length; i++) {
+    body += `${String(offsets[i]).padStart(10, "0")} 0000 n \n`;
+  }
+  body += `trailer\n<< /Size ${objs.length + 1} /Root 1 0 R /Encrypt 4 0 R /ID [<AABB> <CCDD>] >>\nstartxref\n${xrefStart}\n%%EOF\n`;
+  return new Uint8Array(Buffer.from(body, "utf8"));
+}
 
 describe("W7: file format parsing, virtual sections, error paths, and section vs page citations", () => {
   it("splits multi-paragraph DOCX, MD, and TXT into ~2,500-char virtual sections with pageCount null", async () => {
@@ -149,5 +172,15 @@ describe("W7: file format parsing, virtual sections, error paths, and section vs
       "corrupt.pdf"
     );
     expect(badPdfErr.message).toMatch(/corrupted or invalid/i);
+
+    // Real encrypted PDF bytes through pdfjs trigger genuine PasswordException -> friendly error
+    let caughtPdfErr: unknown = null;
+    try {
+      await pdfjs.getDocument({ data: buildMinimalEncryptedPdfBuffer(), isEvalSupported: false }).promise;
+    } catch (err) {
+      caughtPdfErr = err;
+    }
+    expect(caughtPdfErr).not.toBeNull();
+    expect(classifyPdfError(caughtPdfErr, "encrypted.pdf").message).toMatch(/password-protected/i);
   });
 });

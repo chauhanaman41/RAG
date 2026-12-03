@@ -30,6 +30,28 @@ function buildMinimalPdfBuffer(lineText: string | null): Buffer {
   return Buffer.from(body, "utf8");
 }
 
+function buildEncryptedPdfBuffer(): Buffer {
+  const objs = [
+    "1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n",
+    "2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n",
+    "3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] >>\nendobj\n",
+    "4 0 obj\n<< /Filter /Standard /V 1 /R 2 /Length 40 /O <0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF> /U <0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF> /P -4 >>\nendobj\n"
+  ];
+  let body = "%PDF-1.4\n";
+  const offsets = [0];
+  for (const o of objs) {
+    offsets.push(Buffer.byteLength(body, "utf8"));
+    body += o;
+  }
+  const xrefStart = Buffer.byteLength(body, "utf8");
+  body += `xref\n0 ${objs.length + 1}\n0000000000 65535 f \n`;
+  for (let i = 1; i <= objs.length; i++) {
+    body += `${String(offsets[i]).padStart(10, "0")} 0000 n \n`;
+  }
+  body += `trailer\n<< /Size ${objs.length + 1} /Root 1 0 R /Encrypt 4 0 R /ID [<AABB> <CCDD>] >>\nstartxref\n${xrefStart}\n%%EOF\n`;
+  return Buffer.from(body, "utf8");
+}
+
 const BIG_DATA_PDF = path.resolve(__dirname, "../../../testdata/big_data_analytics_syllabus_deepdive_qa.pdf");
 const UNIT_6_PDF = path.resolve(__dirname, "../../../testdata/Unit 6 and 7.pdf");
 
@@ -210,6 +232,17 @@ test("W7: browser DOCX, MD, TXT, corrupt PDF/DOCX error paths, and section citat
   });
   await expect(page.getByText("Workspace Docs (0)")).toBeVisible();
 
+  // 1b. Real encrypted/password-protected PDF shows clear password error, 0 docs added
+  await fileInput.setInputFiles({
+    name: "encrypted.pdf",
+    mimeType: "application/pdf",
+    buffer: buildEncryptedPdfBuffer()
+  });
+  await expect(page.getByText(/"encrypted\.pdf" is password-protected/i)).toBeVisible({
+    timeout: 15_000
+  });
+  await expect(page.getByText("Workspace Docs (0)")).toBeVisible();
+
   // 2. Corrupt DOCX shows clear error, 0 docs added
   await fileInput.setInputFiles({
     name: "corrupt-file.docx",
@@ -290,8 +323,18 @@ test("W7: browser DOCX, MD, TXT, corrupt PDF/DOCX error paths, and section citat
   await expect(answerRegion).toContainText("sample (section 2)", { timeout: 15_000 });
   await expect(page.getByRole("region", { name: /retrieved sources/i })).toContainText("section 2");
 
-  // Cleanup
+  // 6. Per-document UI delete removes only that document, persists across reload, and invalidates cached answers
   await page.unroute("**/api/query");
+  await page.locator("li", { hasText: "guide" }).getByRole("button", { name: /^delete$/i }).click();
+  await expect(page.getByText("Workspace Docs (2)")).toBeVisible({ timeout: 15_000 });
+  await page.reload({ waitUntil: "networkidle" });
+  await expect(page.getByText("Workspace Docs (2)")).toBeVisible({ timeout: 15_000 });
+  await page.getByRole("textbox", { name: "Question" }).fill("List the uploaded documents");
+  await page.getByRole("button", { name: /^ask$/i }).click();
+  await expect(answerRegion).toContainText("sample", { timeout: 15_000 });
+  await expect(answerRegion).not.toContainText("guide");
+
+  // Cleanup
   await page.getByRole("button", { name: /settings and data controls/i }).click();
   await page.getByRole("button", { name: /delete my data/i }).click();
   await page.getByRole("button", { name: /yes, erase everything/i }).click();

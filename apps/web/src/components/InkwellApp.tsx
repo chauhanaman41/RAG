@@ -816,6 +816,7 @@ export function InkwellApp() {
                             await fetch(`/api/notebook?doc_id=${encodeURIComponent(docKey)}`, {
                               method: "DELETE"
                             });
+                            setPinnedDocIds((prev) => prev.filter((id) => id !== docKey));
                             await refreshNotebook();
                           }}
                         >
