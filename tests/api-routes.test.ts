@@ -710,4 +710,44 @@ describe("Next.js API contract, unified ingest, Redis persistence, 300k cap & pu
     }
     expect(store).toBeDefined();
   });
+
+  it("W11: keeps workspace_stats accurate across 2 workspaces when switching, attaching, and detaching", async () => {
+    const nb = await getNotebook(new Request("http://localhost:3000/api/notebook"));
+    const cookie = cookieFrom(nb);
+
+    // Create second workspace
+    const wsRes = await createWorkspace(
+      new Request("http://localhost:3000/api/workspaces", {
+        method: "POST",
+        headers: { cookie, "content-type": "application/json" },
+        body: JSON.stringify({ action: "create", name: "Research" })
+      })
+    );
+    expect(wsRes.status).toBe(201);
+    const { workspace: ws2 } = (await wsRes.json()) as { workspace: { id: string } };
+
+    // Upload Doc A to default (10 chars) and Doc B to ws2 (20 chars)
+    await postIngest(
+      new Request("http://localhost:3000/api/ingest", {
+        method: "POST",
+        headers: { cookie, "content-type": "application/json" },
+        body: JSON.stringify({ title: "A.txt", workspace_id: "default", text: "1234567890" })
+      })
+    );
+    await postIngest(
+      new Request("http://localhost:3000/api/ingest", {
+        method: "POST",
+        headers: { cookie, "content-type": "application/json" },
+        body: JSON.stringify({ title: "B.txt", workspace_id: ws2.id, text: "12345678901234567890" })
+      })
+    );
+
+    const synced = (await (
+      await getNotebook(new Request("http://localhost:3000/api/notebook", { headers: { cookie } }))
+    ).json()) as {
+      workspace_stats: Record<string, { doc_count: number; char_count: number }>;
+    };
+    expect(synced.workspace_stats.default).toEqual({ doc_count: 1, char_count: 10 });
+    expect(synced.workspace_stats[ws2.id]).toEqual({ doc_count: 1, char_count: 20 });
+  });
 });

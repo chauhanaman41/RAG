@@ -297,3 +297,120 @@ test("W7: browser DOCX, MD, TXT, corrupt PDF/DOCX error paths, and section citat
   await page.getByRole("button", { name: /yes, erase everything/i }).click();
   await expect(page.getByText("Workspace Docs (0)")).toBeVisible({ timeout: 15_000 });
 });
+
+test("W11: renders table, bar, line, and flow visuals cleanly with 0 overflow at 360px and 0 Axe violations", async ({
+  page
+}, testInfo) => {
+  test.setTimeout(60_000);
+  const isMobile = testInfo.project.name === "chromium-mobile";
+  await page.goto("/");
+  await page.getByRole("button", { name: /dismiss privacy notice/i }).click();
+
+  if (isMobile) {
+    await page.getByRole("button", { name: /^Files/i }).click();
+  }
+  // Upload a tiny text doc so workspace is non-empty
+  await page.locator('input[type="file"]').setInputFiles({
+    name: "metrics.txt",
+    mimeType: "text/plain",
+    buffer: Buffer.from("Q1: 45 ms, Q2: 30 ms, Node A: 120, Node B: 240, Hive VARCHAR 65355.")
+  });
+  await expect(page.getByText(/Uploaded "metrics"/i)).toBeVisible({ timeout: 15_000 });
+  if (isMobile) {
+    await page.getByRole("button", { name: /^Notebook$/i }).click();
+  }
+
+  const visuals = [
+    {
+      type: "table",
+      title: "Engine Limits",
+      headers: ["Engine", "Max Len"],
+      rows: [["Hive VARCHAR", 65355], ["Pig", 100]]
+    },
+    {
+      type: "bar",
+      title: "Cluster Throughput",
+      unit: "MB/s",
+      items: [{ label: "Node A", value: 120 }, { label: "Node B", value: 240 }]
+    },
+    {
+      type: "line",
+      title: "Latency Trend",
+      unit: "ms",
+      items: [{ label: "Q1", value: 45 }, { label: "Q2", value: 30 }]
+    },
+    {
+      type: "flow",
+      title: "Pipeline Flow",
+      nodes: [{ id: "map", label: "Map" }, { id: "red", label: "Reduce" }],
+      edges: [{ from: "map", to: "red", label: "shuffle" }]
+    }
+  ] as const;
+
+  let callIdx = 0;
+  await page.route("**/api/query", async (route) => {
+    const viz = visuals[callIdx % visuals.length]!;
+    callIdx += 1;
+    const events = [
+      { type: "router", llm_provider: "gemini", llm_model: "gemini-2.5-flash" },
+      {
+        type: "sources",
+        sources: [
+          {
+            index: 1,
+            chunk_id: "doc_m::p1",
+            doc_id: "doc_m",
+            doc_title: "metrics",
+            text: "Q1: 45 ms, Q2: 30 ms, Node A: 120, Node B: 240, Hive VARCHAR 65355.",
+            heading_path: ["Section 1"],
+            page: 1,
+            is_paginated: false,
+            bbox: null,
+            highlight_start: 0,
+            highlight_end: 20,
+            why: "metrics, section 1"
+          }
+        ]
+      },
+      { type: "answer.delta", delta: `Rendered ${viz.type} visual [1].` },
+      { type: "viz", viz, grounded: true },
+      {
+        type: "done",
+        answerable: "yes",
+        confidence: 1,
+        llm_calls_used: 1,
+        actual_cost_usd: 0,
+        shadow_cost_usd: 0,
+        cache_hit: false,
+        total_ms: 25
+      }
+    ];
+    await route.fulfill({
+      status: 200,
+      headers: { "content-type": "text/event-stream; charset=utf-8" },
+      body: events.map((ev) => `data: ${JSON.stringify(ev)}\n\n`).join("")
+    });
+  });
+
+  const askInput = page.getByRole("textbox", { name: "Question" });
+  const answerRegion = page.getByRole("region", { name: /^answer$/i });
+
+  for (const v of visuals) {
+    await askInput.fill(`Show ${v.type}`);
+    await page.getByRole("button", { name: /^ask$/i }).click();
+    await expect(answerRegion).toContainText(v.title, { timeout: 15_000 });
+  }
+
+  const overflow = await page.evaluate(() => document.documentElement.scrollWidth > window.innerWidth + 1);
+  expect(overflow).toBe(false);
+
+  const axe = await new AxeBuilder({ page })
+    .withTags(["wcag2a", "wcag2aa", "wcag21aa"])
+    .analyze();
+  expect(axe.violations.filter((v) => v.impact === "critical" || v.impact === "serious")).toEqual([]);
+
+  await page.unroute("**/api/query");
+  await page.getByRole("button", { name: /settings and data controls/i }).click();
+  await page.getByRole("button", { name: /delete my data/i }).click();
+  await page.getByRole("button", { name: /yes, erase everything/i }).click();
+});
