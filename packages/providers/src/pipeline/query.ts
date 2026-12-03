@@ -407,6 +407,78 @@ function verifyCitations(
   return { sources: verifiedSources, droppedCount, indexMap };
 }
 
+function maskMarkdownCode(input: string): { masked: string; restore: (text: string) => string } {
+  const masks: string[] = [];
+  const token = (idx: number) => `\uE000INKWELL_CODE_${idx}\uE001`;
+  let out = "";
+  let i = 0;
+
+  while (i < input.length) {
+    // 1. Fenced code block starting at beginning of line (``` or ~~~)
+    const atLineStart = i === 0 || input[i - 1] === "\n";
+    if (atLineStart) {
+      const rest = input.slice(i);
+      const fenceMatch = /^([ \t]{0,3}(`{3,}|~{3,}))[^\n]*\n/.exec(rest);
+      if (fenceMatch) {
+        const fenceChars = fenceMatch[2]!;
+        const fenceChar = fenceChars[0]!;
+        const minLen = fenceChars.length;
+        const closeRe = new RegExp(`\\n[ \\t]{0,3}${fenceChar}{${minLen},}[ \\t]*(?=\\r?\\n|$)`);
+        const afterOpen = rest.slice(fenceMatch[0].length);
+        const closeMatch = closeRe.exec(afterOpen);
+        const blockLen = closeMatch
+          ? fenceMatch[0].length + closeMatch.index + closeMatch[0].length
+          : rest.length;
+        const idx = masks.length;
+        masks.push(input.slice(i, i + blockLen));
+        out += token(idx);
+        i += blockLen;
+        continue;
+      }
+    }
+
+    // 2. Inline code span (`...` / ``...``)
+    if (input[i] === "`") {
+      let ticks = 0;
+      while (i + ticks < input.length && input[i + ticks] === "`") ticks++;
+      let j = i + ticks;
+      let foundClose = -1;
+      while (j < input.length) {
+        if (input[j] === "\n" && input[j + 1] === "\n") break;
+        if (input[j] === "`") {
+          let closeTicks = 0;
+          while (j + closeTicks < input.length && input[j + closeTicks] === "`") closeTicks++;
+          if (closeTicks === ticks) {
+            foundClose = j + closeTicks;
+            break;
+          }
+          j += closeTicks;
+        } else {
+          j++;
+        }
+      }
+      if (foundClose !== -1) {
+        const idx = masks.length;
+        masks.push(input.slice(i, foundClose));
+        out += token(idx);
+        i = foundClose;
+        continue;
+      }
+      out += input.slice(i, i + ticks);
+      i += ticks;
+      continue;
+    }
+
+    out += input[i]!;
+    i++;
+  }
+
+  return {
+    masked: out,
+    restore: (text: string) => text.replace(/\uE000INKWELL_CODE_(\d+)\uE001/g, (_, idx) => masks[Number(idx)] ?? "")
+  };
+}
+
 function remapInlineCitations(
   answer: string,
   indexMap: Map<number, number>,
@@ -423,19 +495,52 @@ function remapInlineCitations(
     }
   }
 
-  const remapped = answer.replace(/(?<![a-zA-Z0-9_])\[(\d+)\]/g, (full, numStr) => {
-    const n = Number(numStr);
-    if (n < 1) return full;
+  const { masked, restore } = maskMarkdownCode(answer);
+  let lastCitationEnd = -1;
+  let remapped = "";
+  let cursor = 0;
+  const re = /\[(\d+)\]/g;
+  let match: RegExpExecArray | null;
+
+  while ((match = re.exec(masked)) !== null) {
+    const offset = match.index;
+    const full = match[0]!;
+    const matchEnd = offset + full.length;
+    remapped += masked.slice(cursor, offset);
+    cursor = matchEnd;
+
+    const prevChar = offset > 0 ? masked[offset - 1]! : "";
+    const precededByIdent = /[a-zA-Z0-9_$]/.test(prevChar);
+    const precededByNonCitationBracket = prevChar === "]" && lastCitationEnd !== offset;
+    if (precededByIdent || precededByNonCitationBracket) {
+      remapped += full;
+      continue;
+    }
+
+    const n = Number(match[1]);
+    if (!Number.isFinite(n) || n < 1) {
+      remapped += full;
+      continue;
+    }
+
     if (n > rawCount) {
       if (pageCounts.get(n) === 1 && pageToIndex.has(n)) {
-        return `[${pageToIndex.get(n)}]`;
+        lastCitationEnd = matchEnd;
+        remapped += `[${pageToIndex.get(n)}]`;
+      } else {
+        remapped += full;
       }
-      return full;
+      continue;
     }
+
+    lastCitationEnd = matchEnd;
     const mapped = indexMap.get(n);
-    return mapped !== undefined ? `[${mapped}]` : "";
-  });
-  return remapped.replace(/ {2,}/g, " ").replace(/ +([.,;:!?])/g, "$1").trim();
+    remapped += mapped !== undefined ? `[${mapped}]` : "";
+  }
+  remapped += masked.slice(cursor);
+
+  const tidied = remapped.replace(/ {2,}/g, " ").replace(/ +([.,;:!?])/g, "$1").trim();
+  return restore(tidied);
 }
 
 export async function* runQueryPipeline(params: {

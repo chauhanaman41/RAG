@@ -886,4 +886,64 @@ describe("Milestone 3-4: Unified ingest, Redis persistence, grounded JSON answer
       globalThis.fetch = origFetch;
     }
   });
+
+  it("W1: preserves code blocks, inline code, array indexing a[0][1] & arr[2] while remapping citations and [10] fallback", async () => {
+    const answerText = [
+      "Dropped [1], kept [2], and page fallback [10].",
+      "Adjacent [1][2] and valid pair [2][3].",
+      "Inline `[1]` and ``arr `[2]` `` stay literal.",
+      "Array indexing a[0][1], arr[2], obj_1[1] stay literal.",
+      "```python",
+      "x = a[0][1]",
+      "y = buf[2]  # keep double space",
+      "```",
+      "~~~js",
+      "const z = m[1][2];",
+      "~~~"
+    ].join("\n");
+
+    const mockLlm = makeMockLlm("gemini", "gemini-2.5-flash", () =>
+      JSON.stringify({
+        found: true,
+        answer: answerText,
+        citations: [
+          { doc: "MissingDoc", page: 1 }, // [1] dropped
+          { doc: "Spec", page: 2 },       // [2] -> [1]
+          { doc: "Spec", page: 10 }       // [3] -> [2], also page fallback [10] -> [2]
+        ],
+        visual: null
+      })
+    );
+
+    const router = new ProviderRouter({ llms: { gemini: mockLlm } });
+    await runUnifiedIngest({
+      router,
+      sessionId: "sess_w1",
+      ip: "127.0.0.1",
+      input: {
+        title: "Spec.pdf",
+        workspace_id: "default",
+        page_count: 10,
+        pages: {
+          "2": "Page two verified claim.",
+          "10": "Page ten verified claim."
+        },
+        source_type: "pdf"
+      }
+    });
+
+    const events = await collectQuery(router, "Check code and arrays", "sess_w1");
+    const answer = events
+      .filter((e): e is Extract<SSEEvent, { type: "answer.delta" }> => e.type === "answer.delta")
+      .map((e) => e.delta)
+      .join("");
+
+    expect(answer).toContain("Dropped, kept [1], and page fallback [2].");
+    expect(answer).toContain("Adjacent [1] and valid pair [1][2].");
+    expect(answer).toContain("Inline `[1]` and ``arr `[2]` `` stay literal.");
+    expect(answer).toContain("Array indexing a[0][1], arr[2], obj_1[1] stay literal.");
+    expect(answer).toContain("x = a[0][1]");
+    expect(answer).toContain("y = buf[2]  # keep double space");
+    expect(answer).toContain("const z = m[1][2];");
+  });
 });
