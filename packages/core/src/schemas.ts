@@ -142,64 +142,45 @@ export type PlanOutput = z.infer<typeof PlanOutputSchema>;
 
 export const VizSpecSchema = z.discriminatedUnion("type", [
   z.object({
-    type: z.literal("flow"),
-    title: z.string().max(120),
-    nodes: z.array(z.object({ id: z.string(), label: z.string().max(80) })).min(2).max(10),
-    edges: z.array(z.object({ from: z.string(), to: z.string(), label: z.string().max(60).optional() })).max(15)
+    type: z.literal("table"),
+    title: z.string().trim().min(1).max(120),
+    headers: z.array(z.string().trim().min(1).max(50)).min(2).max(6),
+    rows: z.array(z.array(z.union([z.string().max(80), z.number()]))).min(1).max(12)
   }),
   z.object({
-    type: z.literal("timeline"),
-    title: z.string().max(120),
-    events: z
-      .array(
-        z.object({
-          date: z.string().max(40),
-          label: z.string().max(80),
-          value: z.number().optional()
-        })
-      )
+    type: z.literal("bar"),
+    title: z.string().trim().min(1).max(120),
+    unit: z.string().max(24).optional(),
+    items: z
+      .array(z.object({ label: z.string().trim().min(1).max(60), value: z.number() }))
       .min(2)
       .max(10)
   }),
   z.object({
-    type: z.literal("bar"),
-    title: z.string().max(120),
+    type: z.literal("line"),
+    title: z.string().trim().min(1).max(120),
     unit: z.string().max(24).optional(),
-    items: z.array(z.object({ label: z.string().max(60), value: z.number() })).min(2).max(10)
-  }),
-  z.object({
-    type: z.literal("comparison"),
-    title: z.string().max(120),
-    columns: z.array(z.string().max(50)).min(2).max(4),
-    rows: z
-      .array(
-        z.object({
-          metric: z.string().max(60),
-          values: z.array(z.union([z.string().max(60), z.number()]))
-        })
-      )
-      .min(1)
+    items: z
+      .array(z.object({ label: z.string().trim().min(1).max(60), value: z.number() }))
+      .min(2)
       .max(10)
   }),
   z.object({
-    type: z.literal("metric_cards"),
-    title: z.string().max(120),
-    cards: z
+    type: z.literal("flow"),
+    title: z.string().trim().min(1).max(120),
+    nodes: z
+      .array(z.object({ id: z.string().trim().min(1), label: z.string().trim().min(1).max(60) }))
+      .min(2)
+      .max(10),
+    edges: z
       .array(
         z.object({
-          label: z.string().max(50),
-          value: z.union([z.number(), z.string().max(40)]),
-          unit: z.string().max(24).optional()
+          from: z.string().trim().min(1),
+          to: z.string().trim().min(1),
+          label: z.string().max(60).optional()
         })
       )
-      .min(1)
-      .max(6)
-  }),
-  z.object({
-    type: z.literal("table"),
-    title: z.string().max(120),
-    headers: z.array(z.string().max(50)).min(2).max(6),
-    rows: z.array(z.array(z.union([z.string().max(80), z.number()]))).min(1).max(12)
+      .max(15)
   })
 ]);
 export type VizSpec = z.infer<typeof VizSpecSchema>;

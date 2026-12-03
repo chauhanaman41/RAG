@@ -133,9 +133,19 @@ function buildSystemPrompt(): string {
     "1. Answer ONLY from the provided <document> pages. Never use outside knowledge, memory, or assumptions.",
     "2. Report what the documents literally state. If the documents contain an obvious error (such as an inaccurate number, typo, or invalid code syntax), report accurately what the document says without silently correcting or inventing fixes beyond the source text.",
     "3. Cite supporting document name (`doc`) and page number (`page`) for every claim in `citations`. Use inline `[1]`, `[2]` markers in `answer` matching the 1-based array index in `citations` (for example, if `citations` has 1 item from page 10, write `[1]` inline, never `[10]`).",
-    "4. If the answer is not in the provided documents, set `\"found\": false`, `\"answer\": \"This isn't covered in your uploaded documents.\"`, `\"citations\": []`, and `\"visual\": null`.",
-    "5. Output strictly valid JSON with NO markdown prose outside JSON, matching this exact schema:",
-    '{"found": boolean, "answer": string, "citations": [{"doc": string, "page": number}], "visual": null}'
+    '4. If the answer is not in the provided documents, set `"found": false`, `"answer": "This isn\'t covered in your uploaded documents."`, `"citations": []`, and `"visual": null`.',
+    "5. Include `" + '"visual"' + "` ONLY when it clearly helps (tabular comparisons, numeric comparisons, trends across ordered steps, or a multi-step process). Otherwise set `" + '"visual": null' + "`. Never invent numbers in a visual — every number in `table`, `bar`, or `line` must appear verbatim in the cited pages, and `flow` node labels must be short (<= 60 chars) and non-empty.",
+    "6. Allowed `visual` shapes and one example per type:",
+    '- table: {"type":"table","title":string,"headers":string[] (2..6),"rows":(string|number)[][] (1..12)}',
+    '  example: {"type":"table","title":"Engine Limits","headers":["Engine","Max Len"],"rows":[["Hive VARCHAR",65355],["Pig",100]]}',
+    '- bar: {"type":"bar","title":string,"unit"?:string,"items":[{"label":string,"value":number}] (2..10)}',
+    '  example: {"type":"bar","title":"Cluster Throughput","unit":"MB/s","items":[{"label":"Node A", "value":120},{"label":"Node B","value":240}]}',
+    '- line (ordered x labels): {"type":"line","title":string,"unit"?:string,"items":[{"label":string,"value":number}] (2..10)}',
+    '  example: {"type":"line","title":"Latency by Batch","unit":"ms","items":[{"label":"Q1","value":45},{"label":"Q2","value":30}]}',
+    '- flow: {"type":"flow","title":string,"nodes":[{"id":string,"label":string (1..60)}],"edges":[{"from":string,"to":string,"label"?:string}]}',
+    '  example: {"type":"flow","title":"MapReduce Flow","nodes":[{"id":"map","label":"Map"},{"id":"shuf","label":"Shuffle"},{"id":"red","label":"Reduce"}],"edges":[{"from":"map","to":"shuf"},{"from":"shuf","to":"red"}]}',
+    "7. Output strictly valid JSON with NO markdown prose outside JSON, matching this exact schema:",
+    '{"found": boolean, "answer": string, "citations": [{"doc": string, "page": number}], "visual": null | object}'
   ].join("\n");
 }
 
@@ -740,9 +750,16 @@ export async function* runQueryPipeline(params: {
   yield rec({ type: "sources", sources: verifiedSources });
   yield rec({ type: "answer.delta", delta: verifiedAnswer });
 
-  if (structuredResult.visual) {
+  if (structuredResult.visual !== null && structuredResult.visual !== undefined) {
     const vizRes = VizSpecSchema.safeParse(structuredResult.visual);
-    if (vizRes.success) {
+    if (!vizRes.success) {
+      console.warn(
+        JSON.stringify({
+          event: "viz_dropped_malformed",
+          issues: vizRes.error.issues.map((issue) => issue.message).slice(0, 5)
+        })
+      );
+    } else {
       const grounding = validateVizGrounding(vizRes.data, verifiedSources);
       if (grounding.grounded) {
         yield rec({ type: "viz", viz: vizRes.data, grounded: true });
@@ -750,6 +767,7 @@ export async function* runQueryPipeline(params: {
         console.warn(
           JSON.stringify({
             event: "viz_dropped_ungrounded",
+            reason: grounding.reason ?? "ungrounded_numeric_values",
             ungrounded_numbers: grounding.ungroundedNumbers
           })
         );

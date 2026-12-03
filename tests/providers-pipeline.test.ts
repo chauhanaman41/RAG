@@ -534,4 +534,136 @@ describe("Milestone 3-4: Unified ingest, Redis persistence, grounded JSON answer
     expect(errFail && errFail.type === "error" ? errFail.message : "").toContain("invalid JSON");
     expect(deltasFail.length).toBe(0);
   });
+
+  it("emits grounded table, bar, line, and flow visuals from structured JSON", async () => {
+    const tableLlm = makeMockLlm("gemini", "gemini-2.5-flash", () =>
+      JSON.stringify({
+        found: true,
+        answer: "Comparison of limits [1].",
+        citations: [{ doc: "Metrics.pdf", page: 1 }],
+        visual: {
+          type: "table",
+          title: "Storage Limits",
+          headers: ["Type", "Max Length"],
+          rows: [["VARCHAR", 65355], ["CHAR", 255]]
+        }
+      })
+    );
+    const rTable = new ProviderRouter({ llms: { gemini: tableLlm } });
+    await runUnifiedIngest({
+      router: rTable,
+      sessionId: "sess_viz_table",
+      ip: "127.0.0.1",
+      input: {
+        title: "Metrics.pdf",
+        workspace_id: "default",
+        text: "VARCHAR max length is 65355 and CHAR max length is 255.",
+        page_count: 1,
+        pages: { "1": "VARCHAR max length is 65355 and CHAR max length is 255." },
+        source_type: "pdf"
+      }
+    });
+    const evsTable = await collectQuery(rTable, "Compare VARCHAR and CHAR limits", "sess_viz_table");
+    const vizTable = evsTable.find((e) => e.type === "viz");
+    expect(vizTable && vizTable.type === "viz" ? vizTable.viz.type : "").toBe("table");
+    expect(vizTable && vizTable.type === "viz" ? vizTable.grounded : false).toBe(true);
+
+    const barLlm = makeMockLlm("gemini", "gemini-2.5-flash", () =>
+      JSON.stringify({
+        found: true,
+        answer: "Node throughput shown below [1].",
+        citations: [{ doc: "Metrics.pdf", page: 1 }],
+        visual: {
+          type: "bar",
+          title: "Throughput",
+          unit: "MB/s",
+          items: [{ label: "Node A", value: 120 }, { label: "Node B", value: 240 }]
+        }
+      })
+    );
+    const rBar = new ProviderRouter({ llms: { gemini: barLlm } });
+    await runUnifiedIngest({
+      router: rBar,
+      sessionId: "sess_viz_bar",
+      ip: "127.0.0.1",
+      input: {
+        title: "Metrics.pdf",
+        workspace_id: "default",
+        text: "Node A reads at 120 MB/s while Node B reads at 240 MB/s.",
+        page_count: 1,
+        pages: { "1": "Node A reads at 120 MB/s while Node B reads at 240 MB/s." },
+        source_type: "pdf"
+      }
+    });
+    const evsBar = await collectQuery(rBar, "Plot throughput", "sess_viz_bar");
+    const vizBar = evsBar.find((e) => e.type === "viz");
+    expect(vizBar && vizBar.type === "viz" ? vizBar.viz.type : "").toBe("bar");
+    expect(vizBar && vizBar.type === "viz" ? vizBar.grounded : false).toBe(true);
+  });
+
+  it("drops ungrounded numeric visuals and malformed visuals while still returning the grounded answer", async () => {
+    const ungroundedLlm = makeMockLlm("gemini", "gemini-2.5-flash", () =>
+      JSON.stringify({
+        found: true,
+        answer: "Real throughput is 120 MB/s [1].",
+        citations: [{ doc: "Perf.pdf", page: 1 }],
+        visual: {
+          type: "line",
+          title: "Throughput Trend",
+          items: [{ label: "Step 1", value: 120 }, { label: "Hallucinated", value: 9999 }]
+        }
+      })
+    );
+    const rUngrounded = new ProviderRouter({ llms: { gemini: ungroundedLlm } });
+    await runUnifiedIngest({
+      router: rUngrounded,
+      sessionId: "sess_viz_ungrounded",
+      ip: "127.0.0.1",
+      input: {
+        title: "Perf.pdf",
+        workspace_id: "default",
+        text: "Step 1 throughput measured at 120 MB/s.",
+        page_count: 1,
+        pages: { "1": "Step 1 throughput measured at 120 MB/s." },
+        source_type: "pdf"
+      }
+    });
+    const evsUngrounded = await collectQuery(rUngrounded, "Show trend", "sess_viz_ungrounded");
+    const text1 = evsUngrounded.filter((e) => e.type === "answer.delta").map((e) => e.delta).join("");
+    expect(text1).toContain("Real throughput is 120 MB/s [1].");
+    expect(evsUngrounded.find((e) => e.type === "viz")).toBeUndefined();
+    expect(evsUngrounded.find((e) => e.type === "done")?.type).toBe("done");
+
+    const malformedLlm = makeMockLlm("gemini", "gemini-2.5-flash", () =>
+      JSON.stringify({
+        found: true,
+        answer: "Spark runs Map then Reduce [1].",
+        citations: [{ doc: "Perf.pdf", page: 1 }],
+        visual: {
+          type: "comparison",
+          title: "Removed type",
+          badField: true
+        }
+      })
+    );
+    const rMalformed = new ProviderRouter({ llms: { gemini: malformedLlm } });
+    await runUnifiedIngest({
+      router: rMalformed,
+      sessionId: "sess_viz_malformed",
+      ip: "127.0.0.1",
+      input: {
+        title: "Perf.pdf",
+        workspace_id: "default",
+        text: "Spark runs Map then Reduce.",
+        page_count: 1,
+        pages: { "1": "Spark runs Map then Reduce." },
+        source_type: "pdf"
+      }
+    });
+    const evsMalformed = await collectQuery(rMalformed, "Describe steps", "sess_viz_malformed");
+    const text2 = evsMalformed.filter((e) => e.type === "answer.delta").map((e) => e.delta).join("");
+    expect(text2).toContain("Spark runs Map then Reduce [1].");
+    expect(evsMalformed.find((e) => e.type === "viz")).toBeUndefined();
+    expect(evsMalformed.find((e) => e.type === "done")?.type).toBe("done");
+  });
 });

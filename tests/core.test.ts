@@ -27,6 +27,7 @@ import {
   validateProviderRegister,
   validateVizGrounding,
   verifySignedSessionToken,
+  VizSpecSchema,
   type CandidateChunk
 } from "@inkwell/core";
 
@@ -346,5 +347,42 @@ describe("@inkwell/core", () => {
     expect(sources[1]!.expanded_from).toBe(1);
     expect(sources[1]!.why).toBe("Expanded from [1]");
     expect(sources[1]!.why).not.toContain("dense=0.00");
+  });
+
+  it("supports only table, bar, line, and flow schemas and rejects removed visual types", () => {
+    expect(
+      VizSpecSchema.safeParse({
+        type: "line",
+        title: "Latency Trend",
+        unit: "ms",
+        items: [{ label: "T1", value: 12 }, { label: "T2", value: 18 }]
+      }).success
+    ).toBe(true);
+
+    expect(
+      VizSpecSchema.safeParse({
+        type: "flow",
+        title: "Pipeline",
+        nodes: [{ id: "a", label: "Ingest" }, { id: "b", label: "Process" }],
+        edges: [{ from: "a", to: "b" }]
+      }).success
+    ).toBe(true);
+
+    for (const removedType of ["timeline", "comparison", "metric_cards"]) {
+      expect(VizSpecSchema.safeParse({ type: removedType, title: "Old" }).success).toBe(false);
+    }
+
+    // Empty or dangling flow edge fails grounding
+    expect(
+      validateVizGrounding(
+        {
+          type: "flow",
+          title: "Bad Edge",
+          nodes: [{ id: "a", label: "Step A" }, { id: "b", label: "Step B" }],
+          edges: [{ from: "a", to: "missing" }]
+        },
+        []
+      ).grounded
+    ).toBe(false);
   });
 });

@@ -182,26 +182,8 @@ function collectVizNumbers(viz: VizSpec): number[] {
   const nums: number[] = [];
   switch (viz.type) {
     case "bar":
+    case "line":
       for (const item of viz.items) nums.push(item.value);
-      break;
-    case "timeline":
-      for (const ev of viz.events) {
-        if (typeof ev.value === "number") nums.push(ev.value);
-      }
-      break;
-    case "metric_cards":
-      for (const c of viz.cards) {
-        if (typeof c.value === "number") nums.push(c.value);
-        else nums.push(...extractNumbers(c.value));
-      }
-      break;
-    case "comparison":
-      for (const r of viz.rows) {
-        for (const v of r.values) {
-          if (typeof v === "number") nums.push(v);
-          else nums.push(...extractNumbers(v));
-        }
-      }
       break;
     case "table":
       for (const r of viz.rows) {
@@ -212,23 +194,54 @@ function collectVizNumbers(viz: VizSpec): number[] {
       }
       break;
     case "flow":
-      for (const n of viz.nodes) nums.push(...extractNumbers(n.label));
-      for (const e of viz.edges) if (e.label) nums.push(...extractNumbers(e.label));
       break;
   }
   return nums;
 }
 
 /**
- * Validates that every numeric figure inside a generated viz spec appears in retrieved sources.
+ * Validates that every numeric figure inside bar/line/table visuals appears in cited page text,
+ * and that flow node labels are short, non-empty, and edge endpoints exist.
  */
 export function validateVizGrounding(
   viz: VizSpec,
   sources: RetrievedSource[]
-): { grounded: boolean; totalNumbers: number; ungroundedNumbers: number[] } {
+): { grounded: boolean; totalNumbers: number; ungroundedNumbers: number[]; reason?: string } {
   const parsed = VizSpecSchema.safeParse(viz);
   if (!parsed.success) {
-    return { grounded: false, totalNumbers: 0, ungroundedNumbers: [] };
+    return {
+      grounded: false,
+      totalNumbers: 0,
+      ungroundedNumbers: [],
+      reason: "malformed_viz_spec"
+    };
+  }
+
+  if (parsed.data.type === "flow") {
+    const nodeIds = new Set<string>();
+    for (const node of parsed.data.nodes) {
+      const label = node.label.trim();
+      if (!label || label.length > 60) {
+        return {
+          grounded: false,
+          totalNumbers: 0,
+          ungroundedNumbers: [],
+          reason: "invalid_flow_node_label"
+        };
+      }
+      nodeIds.add(node.id);
+    }
+    for (const edge of parsed.data.edges) {
+      if (!nodeIds.has(edge.from) || !nodeIds.has(edge.to)) {
+        return {
+          grounded: false,
+          totalNumbers: 0,
+          ungroundedNumbers: [],
+          reason: "invalid_flow_edge_reference"
+        };
+      }
+    }
+    return { grounded: true, totalNumbers: 0, ungroundedNumbers: [] };
   }
 
   const sourceNumbers = sources.flatMap((s) => extractNumbers(`${s.doc_title} ${s.text}`));
@@ -241,7 +254,8 @@ export function validateVizGrounding(
   return {
     grounded: ungrounded.length === 0,
     totalNumbers: vizNums.length,
-    ungroundedNumbers: ungrounded
+    ungroundedNumbers: ungrounded,
+    reason: ungrounded.length > 0 ? "ungrounded_numeric_values" : undefined
   };
 }
 
