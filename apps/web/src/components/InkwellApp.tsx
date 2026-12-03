@@ -20,6 +20,7 @@ import {
 } from "lucide-react";
 import {
   MAX_WORKSPACE_CHARS,
+  sha256Hex,
   type PrivacyNotices,
   type RetrievedSource,
   type SSEEvent
@@ -183,20 +184,46 @@ export function InkwellApp() {
     setIngestError("");
     setDedupNotice("");
     setEvictedBanner(false);
-    setIngestStatus(`Saving "${params.title}" to workspace...`);
 
     try {
+      const contentHash = await sha256Hex(params.text);
+      const alreadyInWs = wsDocs.some((d) => d.doc_hash === contentHash);
+      if (!alreadyInWs && wsCharsUsed + params.text.length > maxWorkspaceChars) {
+        throw new Error(
+          `Workspace full: adding "${params.title}" (${params.text.length.toLocaleString()} chars) reaches ${(wsCharsUsed + params.text.length).toLocaleString()} / ${maxWorkspaceChars.toLocaleString()} chars. Delete an existing document first.`
+        );
+      }
+
+      const hasPages = Boolean(params.pagesMap && Object.keys(params.pagesMap).length > 0);
+      const bodyPayload = hasPages
+        ? {
+            title: params.title || "Pasted Note",
+            workspace_id: activeWsId,
+            page_count: params.pageCount ?? null,
+            pages: params.pagesMap,
+            source_type: params.sourceType
+          }
+        : {
+            title: params.title || "Pasted Note",
+            workspace_id: activeWsId,
+            text: params.text,
+            page_count: params.pageCount ?? null,
+            source_type: params.sourceType
+          };
+      const serialized = JSON.stringify(bodyPayload);
+      const payloadBytes = new TextEncoder().encode(serialized).length;
+      if (payloadBytes > 4_000_000) {
+        throw new Error(
+          `File too large: extracted payload (${(payloadBytes / 1_000_000).toFixed(2)} MB) exceeds the 4 MB upload limit.`
+        );
+      }
+
+      setIngestStatus(`Saving "${params.title}" to workspace...`);
+
       const res = await fetch("/api/ingest", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          title: params.title || "Pasted Note",
-          workspace_id: activeWsId,
-          text: params.text,
-          page_count: params.pageCount ?? null,
-          pages: params.pagesMap,
-          source_type: params.sourceType
-        })
+        body: serialized
       });
 
       const payload = (await res.json().catch(() => ({}))) as {
@@ -251,8 +278,15 @@ export function InkwellApp() {
     setIngestError("");
     setDedupNotice("");
     setEvictedBanner(false);
-    setIngestStatus(`Parsing ${file.name}...`);
     try {
+      if (file.size > 15 * 1024 * 1024) {
+        setIngestStatus("");
+        setIngestError(
+          `File too large: "${file.name}" (${(file.size / (1024 * 1024)).toFixed(1)} MB) exceeds the 15 MB file limit.`
+        );
+        return;
+      }
+      setIngestStatus(`Parsing ${file.name}...`);
       const lower = file.name.toLowerCase();
       const isPdf = lower.endsWith(".pdf");
       const sourceType: "pdf" | "docx" | "txt" | "md" = isPdf

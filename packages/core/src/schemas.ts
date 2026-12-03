@@ -27,14 +27,21 @@ export function stripControlChars(input: string): string {
 
 export const MAX_WORKSPACE_CHARS = 300_000;
 
-export const UnifiedIngestSchema = z.object({
-  title: z.string().trim().min(1).max(256).transform(stripControlChars),
-  workspace_id: z.string().min(1).max(64).default("default"),
-  text: z.string().trim().min(1).max(600_000).transform(stripControlChars),
-  page_count: z.number().int().positive().nullable().optional(),
-  pages: z.record(z.string().regex(/^\d+$/), z.string().transform(stripControlChars)).optional(),
-  source_type: z.enum(["pdf", "docx", "txt", "md", "paste"]).default("paste")
-});
+export const UnifiedIngestSchema = z
+  .object({
+    title: z.string().trim().min(1).max(256).transform(stripControlChars),
+    workspace_id: z.string().min(1).max(64).default("default"),
+    text: z.string().max(600_000).transform(stripControlChars).optional(),
+    page_count: z.number().int().positive().nullable().optional(),
+    pages: z.record(z.string().regex(/^\d+$/), z.string().transform(stripControlChars)).optional(),
+    source_type: z.enum(["pdf", "docx", "txt", "md", "paste"]).default("paste")
+  })
+  .refine(
+    (d) =>
+      Boolean(d.text?.trim()) ||
+      Boolean(d.pages && Object.values(d.pages).some((p) => p.trim().length > 0)),
+    { message: "Document must contain readable text or pages." }
+  );
 export type UnifiedIngestInput = z.infer<typeof UnifiedIngestSchema>;
 
 export const QueryRequestSchema = z.object({

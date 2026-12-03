@@ -89,7 +89,7 @@ export async function runUnifiedIngest(params: {
   const fullText =
     Object.keys(cleanedPages).length > 0
       ? Object.values(cleanedPages).join("\n\n")
-      : cleanExtractedText(input.text);
+      : cleanExtractedText(input.text ?? "");
 
   if (!fullText) {
     return {
@@ -196,7 +196,6 @@ export async function runUnifiedIngest(params: {
     doc_hash: docHash,
     page_count: pageCount,
     char_count: charCount,
-    text: fullText,
     pages: cleanedPages,
     created_at: now
   };

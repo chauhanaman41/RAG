@@ -6,7 +6,7 @@ import { prepareRequest, sanitizePublicError, withSessionCookie } from "@/lib/ht
 export const runtime = "nodejs";
 export const maxDuration = 60;
 
-const MAX_REQUEST_BYTES = 1_500_000;
+const MAX_REQUEST_BYTES = 4_200_000;
 
 export async function POST(req: Request) {
   try {
@@ -50,7 +50,10 @@ export async function POST(req: Request) {
       router: ctx.router,
       sessionId: ctx.sessionId,
       ip: ctx.ip,
-      input: parsed.data
+      input: {
+        ...parsed.data,
+        text: parsed.data.text ?? ""
+      }
     });
 
     const body = result.ok

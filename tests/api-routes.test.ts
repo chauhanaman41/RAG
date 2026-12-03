@@ -237,7 +237,6 @@ describe("Next.js API contract, unified ingest, Redis persistence, 300k cap & pu
       doc_hash: "a".repeat(64),
       page_count: 1,
       char_count: 5,
-      text: "stale",
       pages: { "1": "stale" },
       created_at: eightDaysAgo
     });

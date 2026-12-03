@@ -25,7 +25,6 @@ export interface StoredDocumentContent {
   doc_hash: string;
   page_count: number | null;
   char_count: number;
-  text: string;
   pages: Record<string, string>;
   created_at: string;
 }

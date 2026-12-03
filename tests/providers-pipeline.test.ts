@@ -743,7 +743,6 @@ describe("Milestone 3-4: Unified ingest, Redis persistence, grounded JSON answer
       doc_hash: "a".repeat(64),
       page_count: 3,
       char_count: 340_000,
-      text: "huge",
       pages: {
         "1": "a".repeat(200_000),
         "2": "b".repeat(120_000),
@@ -812,5 +811,79 @@ describe("Milestone 3-4: Unified ingest, Redis persistence, grounded JSON answer
     expect(errEv2 && errEv2.type === "error" ? errEv2.code : "").toBe("OUTPUT_TRUNCATED");
     expect(errEv2 && errEv2.type === "error" ? errEv2.message.toLowerCase() : "").toContain("output length limit");
     expect(evs2.filter((e) => e.type === "answer.delta").length).toBe(0);
+  });
+
+  it("splits documents exceeding ~800 KB across multiple Redis keys (e.g. 295k Devanagari 3-byte chars) and stores text once", async () => {
+    const kv = new Map<string, { val: string; ttl: number }>();
+    let maxCmdBytes = 0;
+    const origFetch = globalThis.fetch;
+
+    globalThis.fetch = (async (_url: unknown, init?: RequestInit) => {
+      const bodyStr = String(init?.body ?? "[]");
+      const bytes = Buffer.byteLength(bodyStr, "utf8");
+      if (bytes > maxCmdBytes) maxCmdBytes = bytes;
+      // Upstash Free enforces ~1 MB (1,048,576 bytes) max per HTTP request
+      if (bytes > 1_048_576) {
+        return new Response(JSON.stringify({ error: "max request size exceeded" }), { status: 413 });
+      }
+      const cmd = JSON.parse(bodyStr) as Array<string | number>;
+      const op = String(cmd[0]).toUpperCase();
+      if (op === "GET") {
+        return new Response(JSON.stringify({ result: kv.get(String(cmd[1]))?.val ?? null }), { status: 200 });
+      }
+      if (op === "SET") {
+        const key = String(cmd[1]);
+        const val = String(cmd[2]);
+        const exIdx = cmd.indexOf("EX");
+        const ttl = exIdx >= 0 ? Number(cmd[exIdx + 1]) : 0;
+        if (cmd.includes("NX") && kv.has(key)) {
+          return new Response(JSON.stringify({ result: null }), { status: 200 });
+        }
+        kv.set(key, { val, ttl });
+        return new Response(JSON.stringify({ result: "OK" }), { status: 200 });
+      }
+      if (op === "EXPIRE") {
+        const k = String(cmd[1]);
+        const entry = kv.get(k);
+        if (entry) entry.ttl = Number(cmd[2]);
+        return new Response(JSON.stringify({ result: entry ? 1 : 0 }), { status: 200 });
+      }
+      if (op === "DEL") {
+        let count = 0;
+        for (const k of cmd.slice(1)) if (kv.delete(String(k))) count++;
+        return new Response(JSON.stringify({ result: count }), { status: 200 });
+      }
+      if (op === "SADD" || op === "SREM") {
+        return new Response(JSON.stringify({ result: 1 }), { status: 200 });
+      }
+      return new Response(JSON.stringify({ result: ["0", []] }), { status: 200 });
+    }) as typeof fetch;
+
+    try {
+      const redis = new UpstashStateStore("https://mock.upstash.io", "tok");
+      const router = new ProviderRouter({ state: redis });
+      const text295kDevanagari = "क".repeat(295_000); // 3 bytes/char = 885 KB raw!
+      const ing = await runUnifiedIngest({
+        router,
+        sessionId: "sess_devanagari",
+        ip: "127.0.0.1",
+        input: {
+          title: "Sanskrit Text.txt",
+          workspace_id: "default",
+          text: "",
+          pages: { "1": text295kDevanagari },
+          page_count: 1,
+          source_type: "txt"
+        }
+      });
+      expect(ing.ok).toBe(true);
+      expect(maxCmdBytes).toBeLessThanOrEqual(850_000);
+
+      const loaded = await redis.getDocumentContent("sess_devanagari", ing.document!.id);
+      expect(loaded?.pages["1"]).toBe(text295kDevanagari);
+      expect((loaded as unknown as Record<string, unknown>)?.text).toBeUndefined();
+    } finally {
+      globalThis.fetch = origFetch;
+    }
   });
 });

@@ -1,6 +1,127 @@
 import { getConfig } from "@inkwell/core";
 import type { ReserveResult, SessionMeta, StateStore, StoredDocumentContent } from "../types";
 
+const REDIS_DOC_CMD_MAX_BYTES = 750_000;
+const UTF8_ENCODER = new TextEncoder();
+
+interface StoredDocumentManifest {
+  id: string;
+  title: string;
+  doc_hash: string;
+  page_count: number | null;
+  char_count: number;
+  created_at: string;
+  parts: number;
+}
+
+interface StoredDocumentPart {
+  entries: Array<[string, string]>;
+}
+
+function utf8ByteLength(text: string): number {
+  return UTF8_ENCODER.encode(text).length;
+}
+
+function setCommandByteLength(key: string, payload: unknown, ttlSeconds: number): number {
+  return utf8ByteLength(JSON.stringify(["SET", key, JSON.stringify(payload), "EX", ttlSeconds]));
+}
+
+function safeSliceBoundary(text: string, maxChars: number): number {
+  let end = Math.min(text.length, Math.max(1, maxChars));
+  if (end < text.length) {
+    const code = text.charCodeAt(end - 1);
+    if (code >= 0xd800 && code <= 0xdbff) {
+      end = Math.max(1, end - 1);
+    }
+  }
+  return end;
+}
+
+function buildDocumentStorageEntries(
+  baseKey: string,
+  doc: StoredDocumentContent,
+  ttlSeconds: number,
+  maxCmdBytes = REDIS_DOC_CMD_MAX_BYTES
+): Array<{ key: string; value: unknown }> {
+  if (setCommandByteLength(baseKey, doc, ttlSeconds) <= maxCmdBytes) {
+    return [{ key: baseKey, value: doc }];
+  }
+
+  const pageEntries = Object.entries(doc.pages).sort((a, b) => Number(a[0]) - Number(b[0]));
+  const parts: StoredDocumentPart[] = [];
+  let currentEntries: Array<[string, string]> = [];
+
+  const flushCurrent = () => {
+    if (currentEntries.length > 0) {
+      parts.push({ entries: currentEntries });
+      currentEntries = [];
+    }
+  };
+
+  for (const [pageKey, pageText] of pageEntries) {
+    let remaining = pageText;
+    while (remaining.length > 0) {
+      const partKey = `${baseKey}:part:${parts.length}`;
+      const candidateEntries: Array<[string, string]> = [...currentEntries, [pageKey, remaining]];
+      if (setCommandByteLength(partKey, { entries: candidateEntries }, ttlSeconds) <= maxCmdBytes) {
+        currentEntries = candidateEntries;
+        remaining = "";
+        break;
+      }
+
+      if (currentEntries.length > 0) {
+        flushCurrent();
+        continue;
+      }
+
+      // Single page exceeds empty-part byte budget: binary-search largest safe UTF-16 slice
+      let lo = 1;
+      let hi = remaining.length;
+      let best = 1;
+      while (lo <= hi) {
+        const mid = safeSliceBoundary(remaining, Math.floor((lo + hi) / 2));
+        const slice = remaining.slice(0, mid);
+        if (setCommandByteLength(partKey, { entries: [[pageKey, slice]] }, ttlSeconds) <= maxCmdBytes) {
+          best = mid;
+          lo = mid + 1;
+        } else {
+          hi = mid - 1;
+        }
+      }
+      best = safeSliceBoundary(remaining, best);
+      parts.push({ entries: [[pageKey, remaining.slice(0, best)]] });
+      remaining = remaining.slice(best);
+    }
+  }
+  flushCurrent();
+
+  const manifest: StoredDocumentManifest = {
+    id: doc.id,
+    title: doc.title,
+    doc_hash: doc.doc_hash,
+    page_count: doc.page_count,
+    char_count: doc.char_count,
+    created_at: doc.created_at,
+    parts: parts.length
+  };
+
+  const out: Array<{ key: string; value: unknown }> = [];
+  for (let i = 0; i < parts.length; i++) {
+    out.push({ key: `${baseKey}:part:${i}`, value: parts[i]! });
+  }
+  out.push({ key: baseKey, value: manifest });
+  return out;
+}
+
+function isManifest(val: unknown): val is StoredDocumentManifest {
+  return (
+    Boolean(val) &&
+    typeof val === "object" &&
+    typeof (val as StoredDocumentManifest).parts === "number" &&
+    !("pages" in (val as Record<string, unknown>))
+  );
+}
+
 interface StoredEntry {
   value: unknown;
   expiresAt: number | null;
@@ -203,15 +324,48 @@ export class MemoryStateStore implements StateStore {
     doc: StoredDocumentContent,
     ttlDays = getConfig().limits.session_advisory.ttl_days
   ): Promise<void> {
-    await this.setJson(`doc:${sessionId}:${doc.id}`, doc, ttlDays * 86400);
+    const ttlSeconds = ttlDays * 86400;
+    const baseKey = `doc:${sessionId}:${doc.id}`;
+    await this.deleteDocumentContent(sessionId, doc.id);
+    for (const entry of buildDocumentStorageEntries(baseKey, doc, ttlSeconds)) {
+      await this.setJson(entry.key, entry.value, ttlSeconds);
+    }
   }
 
   async getDocumentContent(sessionId: string, docId: string): Promise<StoredDocumentContent | null> {
-    return this.getJson<StoredDocumentContent>(`doc:${sessionId}:${docId}`);
+    const baseKey = `doc:${sessionId}:${docId}`;
+    const raw = await this.getJson<StoredDocumentContent | StoredDocumentManifest>(baseKey);
+    if (!raw) return null;
+    if (!isManifest(raw)) return raw;
+
+    const pages: Record<string, string> = {};
+    for (let i = 0; i < raw.parts; i++) {
+      const part = await this.getJson<StoredDocumentPart>(`${baseKey}:part:${i}`);
+      if (!part) return null;
+      for (const [pageKey, chunk] of part.entries) {
+        pages[pageKey] = (pages[pageKey] ?? "") + chunk;
+      }
+    }
+    return {
+      id: raw.id,
+      title: raw.title,
+      doc_hash: raw.doc_hash,
+      page_count: raw.page_count,
+      char_count: raw.char_count,
+      pages,
+      created_at: raw.created_at
+    };
   }
 
   async deleteDocumentContent(sessionId: string, docId: string): Promise<void> {
-    await this.del(`doc:${sessionId}:${docId}`);
+    const baseKey = `doc:${sessionId}:${docId}`;
+    const raw = await this.getJson<StoredDocumentContent | StoredDocumentManifest>(baseKey);
+    await this.del(baseKey);
+    if (isManifest(raw)) {
+      for (let i = 0; i < raw.parts; i++) {
+        await this.del(`${baseKey}:part:${i}`);
+      }
+    }
   }
 
   async listSessionIds(): Promise<string[]> {
@@ -403,8 +557,16 @@ export class UpstashStateStore implements StateStore {
     const meta = (await this.getSessionMeta(sessionId)) ?? defaultSessionMeta(sessionId);
     meta.last_active_at = new Date().toISOString();
     await this.saveSessionMeta(meta);
+    const ttlSeconds = ttlDays * 86400;
     for (const d of meta.documents) {
-      await this.cmd(["EXPIRE", `doc:${sessionId}:${d.id || d.doc_id}`, ttlDays * 86400]).catch(() => null);
+      const baseKey = `doc:${sessionId}:${d.id || d.doc_id}`;
+      await this.cmd(["EXPIRE", baseKey, ttlSeconds]).catch(() => null);
+      const manifest = await this.getJson<StoredDocumentContent | StoredDocumentManifest>(baseKey);
+      if (isManifest(manifest)) {
+        for (let i = 0; i < manifest.parts; i++) {
+          await this.cmd(["EXPIRE", `${baseKey}:part:${i}`, ttlSeconds]).catch(() => null);
+        }
+      }
     }
     return true;
   }
@@ -432,15 +594,49 @@ export class UpstashStateStore implements StateStore {
     doc: StoredDocumentContent,
     ttlDays = getConfig().limits.session_advisory.ttl_days
   ): Promise<void> {
-    await this.setJson(`doc:${sessionId}:${doc.id}`, doc, ttlDays * 86400);
+    const ttlSeconds = ttlDays * 86400;
+    const baseKey = `doc:${sessionId}:${doc.id}`;
+    await this.deleteDocumentContent(sessionId, doc.id);
+    for (const entry of buildDocumentStorageEntries(baseKey, doc, ttlSeconds)) {
+      await this.setJson(entry.key, entry.value, ttlSeconds);
+    }
   }
 
   async getDocumentContent(sessionId: string, docId: string): Promise<StoredDocumentContent | null> {
-    return this.getJson<StoredDocumentContent>(`doc:${sessionId}:${docId}`);
+    const baseKey = `doc:${sessionId}:${docId}`;
+    const raw = await this.getJson<StoredDocumentContent | StoredDocumentManifest>(baseKey);
+    if (!raw) return null;
+    if (!isManifest(raw)) return raw;
+
+    const pages: Record<string, string> = {};
+    for (let i = 0; i < raw.parts; i++) {
+      const part = await this.getJson<StoredDocumentPart>(`${baseKey}:part:${i}`);
+      if (!part) return null;
+      for (const [pageKey, chunk] of part.entries) {
+        pages[pageKey] = (pages[pageKey] ?? "") + chunk;
+      }
+    }
+    return {
+      id: raw.id,
+      title: raw.title,
+      doc_hash: raw.doc_hash,
+      page_count: raw.page_count,
+      char_count: raw.char_count,
+      pages,
+      created_at: raw.created_at
+    };
   }
 
   async deleteDocumentContent(sessionId: string, docId: string): Promise<void> {
-    await this.del(`doc:${sessionId}:${docId}`);
+    const baseKey = `doc:${sessionId}:${docId}`;
+    const raw = await this.getJson<StoredDocumentContent | StoredDocumentManifest>(baseKey);
+    const keys = [baseKey];
+    if (isManifest(raw)) {
+      for (let i = 0; i < raw.parts; i++) {
+        keys.push(`${baseKey}:part:${i}`);
+      }
+    }
+    await this.cmd(["DEL", ...keys]);
   }
 
   async listSessionIds(): Promise<string[]> {
