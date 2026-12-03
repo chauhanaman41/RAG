@@ -43,8 +43,7 @@ function getSessionSecret(): string {
   // Derive a deterministic server secret if SESSION_SECRET wasn't explicitly set in Vercel
   const seed =
     process.env.CRON_SECRET ||
-    process.env.QDRANT_API_KEY ||
-    process.env.CF_AI_TOKEN ||
+    process.env.UPSTASH_REDIS_REST_TOKEN ||
     process.env.VERCEL_URL ||
     "inkwell-dev-session-secret-fallback-32ch";
   return createHash("sha256").update(`inkwell-session:${seed}`).digest("hex");

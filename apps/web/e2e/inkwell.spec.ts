@@ -3,9 +3,11 @@ import path from "node:path";
 import AxeBuilder from "@axe-core/playwright";
 import { expect, test } from "@playwright/test";
 
-function buildMinimalPdfBuffer(lineText: string): Buffer {
-  const esc = lineText.replace(/\\/g, "\\\\").replace(/\(/g, "\\(").replace(/\)/g, "\\)");
-  const stream = `BT\n/F1 12 Tf\n72 720 Td\n(${esc}) Tj\nET\n`;
+function buildMinimalPdfBuffer(lineText: string | null): Buffer {
+  const stream =
+    lineText !== null
+      ? `BT\n/F1 12 Tf\n72 720 Td\n(${lineText.replace(/\\/g, "\\\\").replace(/\(/g, "\\(").replace(/\)/g, "\\)")}) Tj\nET\n`
+      : "q\n10 10 100 100 re\nS\nQ\n";
   const objs = [
     "1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n",
     "2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n",
@@ -31,13 +33,13 @@ function buildMinimalPdfBuffer(lineText: string): Buffer {
 const BIG_DATA_PDF = path.resolve(__dirname, "../../../testdata/big_data_analytics_syllabus_deepdive_qa.pdf");
 const UNIT_6_PDF = path.resolve(__dirname, "../../../testdata/Unit 6 and 7.pdf");
 
-test("Milestone 3-4: PDF ingest (scanned negative + Big Data persistence), metadata, cited answer, refusal & WCAG", async ({
+test("Milestone 7: clean UI, scanned PDF rejection, dedup, persistence, cited answer, refusal, 360px overflow & WCAG", async ({
   page
 }, testInfo) => {
   test.setTimeout(60_000);
   await page.goto("/");
 
-  // 1. Privacy notice on first load
+  // 1. Privacy notice on first load & absence of removed M6 UI controls
   const privacyDialog = page.getByRole("dialog", { name: /privacy/i });
   await expect(privacyDialog).toBeVisible();
   if (testInfo.project.name === "chromium-desktop") {
@@ -49,21 +51,35 @@ test("Milestone 3-4: PDF ingest (scanned negative + Big Data persistence), metad
   await page.getByRole("button", { name: /dismiss privacy notice/i }).click();
   await expect(privacyDialog).toBeHidden();
 
+  for (const removedLabel of ["Expert", "Private (Groq ZDR)", "Overview", "Chat (4-turn)"]) {
+    await expect(page.getByRole("button", { name: removedLabel, exact: true })).toHaveCount(0);
+  }
+
   const isMobile = testInfo.project.name === "chromium-mobile";
   if (isMobile) {
     await page.getByRole("button", { name: /^Files/i }).click();
   }
 
-  // 2. Negative test with scanned/vector-outlined Unit 6 and 7.pdf (if present on disk)
+  // Verify upload area & workspace character capacity meter
+  await expect(page.getByText(/Drop PDF, DOCX, MD, TXT/i)).toBeVisible();
+  await expect(page.getByRole("progressbar", { name: /workspace character capacity/i })).toBeVisible();
+
+  // 2. Scanned PDF rejection (real Unit 6 and 7.pdf locally, or no-text vector PDF in CI)
   if (fs.existsSync(UNIT_6_PDF)) {
     await page.locator('input[type="file"]').setInputFiles(UNIT_6_PDF);
-    await expect(page.getByText(/This PDF appears to be scanned images; text-based PDFs only/i)).toBeVisible({
-      timeout: 15_000
+  } else {
+    await page.locator('input[type="file"]').setInputFiles({
+      name: "scanned-vector-only.pdf",
+      mimeType: "application/pdf",
+      buffer: buildMinimalPdfBuffer(null)
     });
-    await expect(page.getByText("Workspace Docs (0)")).toBeVisible();
   }
+  await expect(page.getByText(/This PDF appears to be scanned images; text-based PDFs only/i)).toBeVisible({
+    timeout: 15_000
+  });
+  await expect(page.getByText("Workspace Docs (0)")).toBeVisible();
 
-  // 3. Upload Big Data PDF (or fallback synthetic PDF in CI)
+  // 3. Upload text-based Big Data PDF (or synthetic fallback in CI without testdata PDFs)
   const hasBigDataPdf = fs.existsSync(BIG_DATA_PDF);
   const expectedTitle = hasBigDataPdf ? "big_data_analytics_syllabus_deepdive_qa" : "galitz-sample";
   if (hasBigDataPdf) {
@@ -83,9 +99,10 @@ test("Milestone 3-4: PDF ingest (scanned negative + Big Data persistence), metad
   await expect(page.getByText(expectedTitle).first()).toBeVisible();
   if (hasBigDataPdf) {
     await expect(page.getByText(/11 pages/i).first()).toBeVisible();
+    await expect(page.getByText(/35,799\s*\/\s*300,000 ch/i)).toBeVisible();
   }
 
-  // 4. Re-uploading identical content surfaces visible "Already uploaded" deduplication notice
+  // 4. Duplicate upload notice
   if (hasBigDataPdf) {
     await page.locator('input[type="file"]').setInputFiles(BIG_DATA_PDF);
   } else {
@@ -99,7 +116,7 @@ test("Milestone 3-4: PDF ingest (scanned negative + Big Data persistence), metad
   }
   await expect(page.getByText(/Already uploaded/i)).toBeVisible({ timeout: 15_000 });
 
-  // 5. Refresh page and confirm the document persists in Redis & Workspace Docs
+  // 5. Refresh persistence across page reload
   await page.reload({ waitUntil: "networkidle" });
   if (isMobile) {
     await page.getByRole("button", { name: /^Files/i }).click();
@@ -123,14 +140,14 @@ test("Milestone 3-4: PDF ingest (scanned negative + Big Data persistence), metad
     await expect(answerRegion).toContainText(/1 page/i, { timeout: 15_000 });
   }
 
-  // 7. Grounded question with page citation + out-of-scope refusal on Big Data PDF
+  // 7. Grounded question with clickable page citation + out-of-scope refusal
   if (hasBigDataPdf) {
     await askInput.fill("What does the document say about watermarks?");
     await page.getByRole("button", { name: /^ask$/i }).click();
     await expect(answerRegion).not.toContainText(/11 pages and/i, { timeout: 15_000 });
     await expect(answerRegion).toContainText(/watermark/i, { timeout: 30_000 });
     await expect(answerRegion).toContainText(expectedTitle, { timeout: 15_000 });
-    await expect(answerRegion).toContainText(/p\.\s*\d+|page\s+\d+/i, { timeout: 15_000 });
+    await expect(answerRegion).toContainText(/p\.\s*\d+/i, { timeout: 15_000 });
 
     if (isMobile) {
       await page.getByRole("button", { name: /^Sources/i }).click();
@@ -145,14 +162,13 @@ test("Milestone 3-4: PDF ingest (scanned negative + Big Data persistence), metad
     await expect(answerRegion).toContainText(/This isn't covered in your uploaded documents\./i, {
       timeout: 30_000
     });
-  } else {
     if (isMobile) {
       await page.getByRole("button", { name: /^Sources/i }).click();
     }
-    await expect(page.getByRole("region", { name: /retrieved sources/i })).toContainText(expectedTitle);
+    await expect(page.getByRole("heading", { name: "Sources (0)" })).toBeVisible();
   }
 
-  // 7. Zero horizontal overflow & WCAG 2.1 AA audit
+  // 8. Zero horizontal overflow (including 360px mobile) & WCAG 2.1 AA audit
   const overflow = await page.evaluate(() => document.documentElement.scrollWidth > window.innerWidth + 1);
   expect(overflow).toBe(false);
 
@@ -162,7 +178,7 @@ test("Milestone 3-4: PDF ingest (scanned negative + Big Data persistence), metad
   const severe = axe.violations.filter((v) => v.impact === "critical" || v.impact === "serious");
   expect(severe).toEqual([]);
 
-  // 8. Cleanup test session cleanly
+  // 9. Cleanup test session cleanly
   await page.getByRole("button", { name: /settings and data controls/i }).click();
   await page.getByRole("button", { name: /delete my data/i }).click();
   await page.getByRole("button", { name: /yes, erase everything/i }).click();
