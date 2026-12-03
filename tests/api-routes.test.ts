@@ -750,4 +750,78 @@ describe("Next.js API contract, unified ingest, Redis persistence, 300k cap & pu
     expect(synced.workspace_stats.default).toEqual({ doc_count: 1, char_count: 10 });
     expect(synced.workspace_stats[ws2.id]).toEqual({ doc_count: 1, char_count: 20 });
   });
+
+  it("W9: propagates AbortSignal from POST /api/query to LLM, stops within 1s, and skips cache write", async () => {
+    let sawAbort = false;
+    const slowGemini: LLMClient = {
+      id: "gemini",
+      model: "gemini-2.5-flash",
+      async *streamChat(opts) {
+        await new Promise<void>((resolve, reject) => {
+          const timer = setTimeout(resolve, 4_000);
+          if (opts.signal) {
+            if (opts.signal.aborted) {
+              clearTimeout(timer);
+              sawAbort = true;
+              reject(new DOMException("Aborted", "AbortError"));
+              return;
+            }
+            opts.signal.addEventListener(
+              "abort",
+              () => {
+                clearTimeout(timer);
+                sawAbort = true;
+                reject(new DOMException("Aborted", "AbortError"));
+              },
+              { once: true }
+            );
+          }
+        });
+        yield {
+          delta: JSON.stringify({
+            found: true,
+            answer: "Slow answer [1].",
+            citations: [{ doc: "SlowDoc", page: 1 }],
+            visual: null
+          })
+        };
+        yield { done: true, usage: { input_tokens: 10, output_tokens: 10, reasoning_tokens: 0 } };
+      }
+    };
+
+    const state = new MemoryStateStore();
+    const router = new ProviderRouter({ state, llms: { gemini: slowGemini } });
+    globalThis.__inkwellRouter = router;
+
+    const nb = await getNotebook(new Request("http://localhost:3000/api/notebook"));
+    const cookie = cookieFrom(nb);
+    const { session_id: sessId } = (await nb.json()) as { session_id: string };
+    await postIngest(
+      new Request("http://localhost:3000/api/ingest", {
+        method: "POST",
+        headers: { cookie, "content-type": "application/json" },
+        body: JSON.stringify({ title: "SlowDoc.txt", workspace_id: "default", text: "Slow doc content." })
+      })
+    );
+
+    const ac = new AbortController();
+    const started = Date.now();
+    setTimeout(() => ac.abort("client-cancelled"), 40);
+
+    const res = await postQuery(
+      new Request("http://localhost:3000/api/query", {
+        method: "POST",
+        headers: { cookie, "content-type": "application/json" },
+        body: JSON.stringify({ q: "Summarize slow doc", workspace: "default" }),
+        signal: ac.signal
+      })
+    );
+    await res.text().catch(() => {});
+    const elapsedMs = Date.now() - started;
+
+    expect(sawAbort).toBe(true);
+    expect(elapsedMs).toBeLessThan(1_000);
+    expect(router.isCircuitOpen("llm:gemini")).toBe(false);
+    expect(await state.delByPrefix(`cache:${sessId}:`)).toBe(0);
+  });
 });

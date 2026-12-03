@@ -317,7 +317,8 @@ function buildKeywordFilteredPrompt(
 async function runStructuredJsonCall(
   llm: LLMClient,
   systemPrompt: string,
-  userPrompt: string
+  userPrompt: string,
+  signal?: AbortSignal
 ): Promise<{
   parsed: StructuredAnswer;
   callsUsed: number;
@@ -336,7 +337,8 @@ async function runStructuredJsonCall(
       messages,
       maxTokens,
       temperature: 0.1,
-      jsonMode: true
+      jsonMode: true,
+      signal
     })) {
       if (chunk.delta) raw += chunk.delta;
       if (chunk.finishReason) finishReason = chunk.finishReason;
@@ -587,8 +589,9 @@ export async function* runQueryPipeline(params: {
   ip: string;
   countryCode?: string | null;
   request: QueryRequest;
+  signal?: AbortSignal;
 }): AsyncIterable<SSEEvent> {
-  const { router, sessionId, ip, countryCode, request } = params;
+  const { router, sessionId, ip, countryCode, request, signal } = params;
   const limits = getConfig().limits;
   const startedAt = Date.now();
 
@@ -761,12 +764,12 @@ export async function* runQueryPipeline(params: {
 
   // 1. Try Gemini (unless circuit open or key unset)
   const gemini = router.llms.gemini;
-  if (gemini && !router.isCircuitOpen("llm:gemini")) {
+  if (!signal?.aborted && gemini && !router.isCircuitOpen("llm:gemini")) {
     try {
       const geminiBaseCap = limits.payload_bounds.max_context_chars_gemini || GEMINI_CONTEXT_CHAR_LIMIT;
       const geminiBudget = geminiBaseCap + computeGeminiOverheadChars(loadedDocs, request.q);
       const built = buildFullWorkspacePrompt(loadedDocs, request.q, geminiBudget);
-      const res = await runStructuredJsonCall(gemini, systemPrompt, built.prompt);
+      const res = await runStructuredJsonCall(gemini, systemPrompt, built.prompt, signal);
       structuredResult = res.parsed;
       activeProviderId = gemini.id;
       activeModelName = gemini.model;
@@ -775,6 +778,9 @@ export async function* runQueryPipeline(params: {
       fallbackBanner = formatOmittedPagesNotice(built.omitted);
       router.recordSuccess("llm:gemini");
     } catch (err) {
+      if (signal?.aborted || (err instanceof Error && err.name === "AbortError")) {
+        return;
+      }
       totalCalls += err instanceof InvalidJsonResponseError ? 2 : 1;
       if (err instanceof InvalidJsonResponseError) {
         yield { type: "stage.end", stage: "generate", ms: Date.now() - genStart, ts: Date.now() };
@@ -796,7 +802,7 @@ export async function* runQueryPipeline(params: {
 
   // 2. Fallback to Groq if Gemini failed (429/5xx) or wasn't configured
   const groq = router.llms.groq;
-  if (!structuredResult && groq && !router.isCircuitOpen("llm:groq")) {
+  if (!signal?.aborted && !structuredResult && groq && !router.isCircuitOpen("llm:groq")) {
     const tpmCheck = await router.state.recordRollingTokens("groq:tpm", 4500, limits.groq.tpm, 60);
     const tpdUsed = await router.state.getInt(`groq:tpd:${new Date().toISOString().slice(0, 10)}`);
     if (!tpmCheck.allowed || tpdUsed + 4500 > limits.groq.tpd) {
@@ -813,7 +819,7 @@ export async function* runQueryPipeline(params: {
               request.q,
               groqCap + computeGeminiOverheadChars(loadedDocs, request.q)
             );
-        const res = await runStructuredJsonCall(groq, systemPrompt, groqBuilt.prompt);
+        const res = await runStructuredJsonCall(groq, systemPrompt, groqBuilt.prompt, signal);
         structuredResult = res.parsed;
         activeProviderId = groq.id;
         activeModelName = groq.model;
@@ -829,6 +835,9 @@ export async function* runQueryPipeline(params: {
         fallbackBanner = omitNote ? `${baseFallback} · ${omitNote}` : baseFallback;
         router.recordSuccess("llm:groq");
       } catch (err) {
+        if (signal?.aborted || (err instanceof Error && err.name === "AbortError")) {
+          return;
+        }
         totalCalls += err instanceof InvalidJsonResponseError ? 2 : 1;
         if (err instanceof InvalidJsonResponseError) {
           yield { type: "stage.end", stage: "generate", ms: Date.now() - genStart, ts: Date.now() };
@@ -986,5 +995,7 @@ export async function* runQueryPipeline(params: {
     total_ms: Date.now() - startedAt
   };
   yield rec(doneEv);
-  await router.state.setJson(cacheKey, { events: cacheable }, limits.payload_bounds.cache_ttl_seconds);
+  if (!signal?.aborted) {
+    await router.state.setJson(cacheKey, { events: cacheable }, limits.payload_bounds.cache_ttl_seconds);
+  }
 }

@@ -44,6 +44,7 @@ export class GeminiLLMClient implements LLMClient {
 
     const res = await fetch(url, {
       method: "POST",
+      signal: req.signal,
       headers: {
         "Content-Type": "application/json",
         "x-goog-api-key": this.apiKey
@@ -76,6 +77,7 @@ export class GeminiLLMClient implements LLMClient {
     let lastFinishReason: string | undefined;
 
     for await (const raw of parseSseStream(res.body)) {
+      if (req.signal?.aborted) break;
       let chunk: {
         candidates?: Array<{
           content?: { parts?: Array<{ text?: string; thought?: boolean }> };
@@ -141,6 +143,7 @@ export class GroqLLMClient implements LLMClient {
     const maxTokens = Math.min(req.maxTokens, getModelMaxTokens(this.model, 1500));
     const res = await fetch("https://api.groq.com/openai/v1/chat/completions", {
       method: "POST",
+      signal: req.signal,
       headers: {
         Authorization: `Bearer ${this.apiKey}`,
         "Content-Type": "application/json"
@@ -170,6 +173,7 @@ export class GroqLLMClient implements LLMClient {
     let lastFinishReason: string | undefined;
 
     for await (const raw of parseSseStream(res.body)) {
+      if (req.signal?.aborted) break;
       let chunk: {
         choices?: Array<{ delta?: { content?: string | null }; finish_reason?: string | null }>;
         usage?: {

@@ -175,26 +175,46 @@ export function withSessionCookie(res: NextResponse, ctx: RequestContext): NextR
 }
 
 export function sseResponse(
-  streamFactory: () => AsyncIterable<unknown>,
-  ctx?: RequestContext
+  streamFactory: (signal: AbortSignal) => AsyncIterable<unknown>,
+  ctx?: RequestContext,
+  requestSignal?: AbortSignal
 ): Response {
   const encoder = new TextEncoder();
+  const ac = new AbortController();
+  if (requestSignal) {
+    if (requestSignal.aborted) {
+      ac.abort(requestSignal.reason);
+    } else {
+      requestSignal.addEventListener("abort", () => ac.abort(requestSignal.reason), { once: true });
+    }
+  }
+
   const stream = new ReadableStream({
     async start(controller) {
       try {
-        for await (const ev of streamFactory()) {
+        for await (const ev of streamFactory(ac.signal)) {
+          if (ac.signal.aborted) break;
           controller.enqueue(encoder.encode(`data: ${JSON.stringify(ev)}\n\n`));
         }
       } catch (err) {
-        const msg = sanitizePublicError(err, "Stream error");
-        controller.enqueue(
-          encoder.encode(
-            `data: ${JSON.stringify({ type: "error", code: "INTERNAL", message: msg, retryable: true })}\n\n`
-          )
-        );
+        if (!ac.signal.aborted) {
+          const msg = sanitizePublicError(err, "Stream error");
+          controller.enqueue(
+            encoder.encode(
+              `data: ${JSON.stringify({ type: "error", code: "INTERNAL", message: msg, retryable: true })}\n\n`
+            )
+          );
+        }
       } finally {
-        controller.close();
+        try {
+          controller.close();
+        } catch {
+          // Stream already closed/cancelled
+        }
       }
+    },
+    cancel(reason) {
+      ac.abort(reason);
     }
   });
 

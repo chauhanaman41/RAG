@@ -95,6 +95,7 @@ export interface LLMChatRequest {
   maxTokens: number;
   temperature?: number;
   jsonMode?: boolean;
+  signal?: AbortSignal;
 }
 
 export interface LLMStreamChunk {
