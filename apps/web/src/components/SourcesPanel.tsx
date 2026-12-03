@@ -70,7 +70,10 @@ export function SourcesPanel({
         pdfjs.GlobalWorkerOptions.workerSrc = "/pdf.worker.min.mjs";
         const doc = await pdfjs.getDocument({
           data: new Uint8Array(orig.bytes),
-          isEvalSupported: false
+          isEvalSupported: false,
+          cMapUrl: "/cmaps/",
+          cMapPacked: true,
+          standardFontDataUrl: "/standard_fonts/"
         }).promise;
         const page = await doc.getPage(selectedSource.page);
         const viewport = page.getViewport({ scale: 1.25 });

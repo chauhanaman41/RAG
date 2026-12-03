@@ -66,6 +66,8 @@ export const IngestBatchSchema = z.object({
   doc_hash: z.string().regex(/^[a-f0-9]{64}$/),
   workspace_id: z.string().min(1).max(64).default("default"),
   template: TemplateIdSchema.default("general"),
+  page_count: z.number().int().nonnegative().nullable().optional(),
+  char_count: z.number().int().nonnegative().optional(),
   total_chunks: z.number().int().positive().max(1000),
   batch_index: z.number().int().nonnegative(),
   total_batches: z.number().int().positive(),

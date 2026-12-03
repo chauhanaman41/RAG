@@ -142,6 +142,7 @@ export async function* runIngestPipeline(params: {
 
   // Register document metadata immediately upon batch 0 so Workspace Docs stays synced
   const estTokens = validChunks.reduce((acc, c) => acc + c.token_count, 0);
+  const inferredBatchChars = validChunks.reduce((acc, c) => acc + c.text.length, 0);
   let docMeta = existingDoc;
   if (!docMeta && batch.batch_index === 0) {
     docMeta = {
@@ -151,6 +152,8 @@ export async function* runIngestPipeline(params: {
       template: batch.template,
       chunk_count: 0,
       total_tokens: 0,
+      page_count: batch.page_count ?? null,
+      char_count: batch.char_count ?? 0,
       workspace_ids: [workspace.id],
       status: batch.total_batches > 1 ? "indexing" : "ready",
       created_at: new Date().toISOString()
@@ -279,12 +282,22 @@ export async function* runIngestPipeline(params: {
     template: batch.template,
     chunk_count: 0,
     total_tokens: 0,
+    page_count: batch.page_count ?? null,
+    char_count: batch.char_count ?? 0,
     workspace_ids: [workspace.id],
     status: "indexing",
     created_at: new Date().toISOString()
   };
   targetDoc.chunk_count += validChunks.length;
   targetDoc.total_tokens += estTokens;
+  if (batch.page_count !== undefined) {
+    targetDoc.page_count = batch.page_count;
+  }
+  if (batch.char_count !== undefined) {
+    targetDoc.char_count = batch.char_count;
+  } else {
+    targetDoc.char_count = (targetDoc.char_count ?? 0) + inferredBatchChars;
+  }
   targetDoc.status =
     batch.batch_index + 1 >= batch.total_batches ? "ready" : "indexing";
   if (!targetDoc.workspace_ids.includes(workspace.id)) {

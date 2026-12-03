@@ -3,9 +3,9 @@
   "version": "1.0.0",
   "private": true,
   "scripts": {
-    "predev": "node -e \"const fs=require('fs');fs.mkdirSync('public',{recursive:true});fs.copyFileSync(require.resolve('pdfjs-dist/build/pdf.worker.min.mjs'),'public/pdf.worker.min.mjs')\"",
+    "predev": "node -e \"const fs=require('fs'),path=require('path');fs.mkdirSync('public',{recursive:true});const root=path.dirname(require.resolve('pdfjs-dist/package.json'));fs.copyFileSync(path.join(root,'build/pdf.worker.min.mjs'),'public/pdf.worker.min.mjs');fs.cpSync(path.join(root,'cmaps'),'public/cmaps',{recursive:true});fs.cpSync(path.join(root,'standard_fonts'),'public/standard_fonts',{recursive:true})\"",
     "dev": "next dev",
-    "prebuild": "node -e \"const fs=require('fs');fs.mkdirSync('public',{recursive:true});fs.copyFileSync(require.resolve('pdfjs-dist/build/pdf.worker.min.mjs'),'public/pdf.worker.min.mjs')\"",
+    "prebuild": "node -e \"const fs=require('fs'),path=require('path');fs.mkdirSync('public',{recursive:true});const root=path.dirname(require.resolve('pdfjs-dist/package.json'));fs.copyFileSync(path.join(root,'build/pdf.worker.min.mjs'),'public/pdf.worker.min.mjs');fs.cpSync(path.join(root,'cmaps'),'public/cmaps',{recursive:true});fs.cpSync(path.join(root,'standard_fonts'),'public/standard_fonts',{recursive:true})\"",
     "build": "next build",
     "start": "next start",
     "typecheck": "tsc --noEmit"

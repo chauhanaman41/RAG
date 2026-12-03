@@ -68,6 +68,8 @@ interface DocDto {
   template: TemplateId;
   chunk_count: number;
   total_tokens: number;
+  page_count?: number | null;
+  char_count?: number;
   workspace_ids: string[];
   status?: "indexing" | "ready" | "partial";
 }
@@ -282,7 +284,8 @@ export function InkwellApp() {
     title: string,
     text: string,
     blocks?: WorkerChunkRequest["blocks"],
-    originalFile?: File
+    originalFile?: File,
+    docStats?: { pageCount?: number | null; charCount?: number }
   ) => {
     if (!text.trim()) return;
     setIngesting(true);
@@ -312,7 +315,9 @@ export function InkwellApp() {
         template: selectedTemplate,
         fileName: originalFile?.name,
         text,
-        blocks
+        blocks,
+        pageCount: docStats?.pageCount ?? null,
+        charCount: docStats?.charCount ?? text.length
       });
 
       if (workerOut.error) throw new Error(workerOut.error);
@@ -349,14 +354,20 @@ export function InkwellApp() {
     setEvictedBanner(false);
     setIngestStatus(`Parsing ${file.name}...`);
     try {
+      const isPdf = file.name.toLowerCase().endsWith(".pdf");
       const parsed = await parseBrowserFile(file);
-      if (!parsed.text.trim()) {
+      if ((isPdf && parsed.rawTextItemCount === 0) || !parsed.text.trim()) {
         setIngestStatus("");
         setIngestError(
-          `No extractable text found in ${file.name}. Scanned/image-only PDFs require offline OCR (notebooks/04_offline_ocr_ingest.ipynb).`
+          isPdf
+            ? "This PDF appears to be scanned images; text-based PDFs only."
+            : `No extractable text found in ${file.name}.`
         );
       } else {
-        await ingestTextOrBlocks(parsed.title, parsed.text, parsed.blocks, file);
+        await ingestTextOrBlocks(parsed.title, parsed.text, parsed.blocks, file, {
+          pageCount: parsed.pageCount,
+          charCount: parsed.charCount
+        });
       }
     } catch (err) {
       setIngestStatus("");
@@ -1033,7 +1044,7 @@ export function InkwellApp() {
                       </div>
 
                       <div className="muted" style={{ fontSize: "0.76rem", marginTop: 3 }}>
-                        {d.chunk_count} chunks · {d.template}
+                        {d.chunk_count} chunks{d.page_count ? ` · ${d.page_count}p` : ""} · {d.template}
                       </div>
 
                       <div className="pill-row" style={{ marginTop: 6 }}>

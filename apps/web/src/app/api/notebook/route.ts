@@ -43,6 +43,10 @@ export async function GET(req: Request) {
           }
           for (const [docId, list] of byDoc.entries()) {
             const first = list[0]!;
+            const maxPage = list.reduce(
+              (m, c) => (typeof c.page === "number" && c.page > m ? c.page : m),
+              0
+            );
             session.documents.push({
               doc_id: docId,
               doc_title: first.doc_title,
@@ -50,6 +54,8 @@ export async function GET(req: Request) {
               template: "general",
               chunk_count: list.length,
               total_tokens: list.reduce((a, c) => a + c.token_count, 0),
+              page_count: maxPage > 0 ? maxPage : null,
+              char_count: list.reduce((a, c) => a + c.text.length, 0),
               workspace_ids: first.workspace_ids,
               status: "ready",
               created_at: new Date().toISOString()

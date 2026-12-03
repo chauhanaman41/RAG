@@ -24,6 +24,8 @@ export interface DocumentMeta {
   template: TemplateId;
   chunk_count: number;
   total_tokens: number;
+  page_count?: number | null;
+  char_count?: number;
   workspace_ids: string[];
   status?: "indexing" | "ready" | "partial";
   created_at: string;

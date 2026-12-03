@@ -58,7 +58,7 @@ test("Inkwell 3-pane UI, PDF upload, citations & WCAG 2.1 AA audit", async ({ pa
     buffer: pdfBytes
   });
   await expect(page.getByText(/Indexed \d+ chunks/i)).toBeVisible({ timeout: 25_000 });
-  await expect(page.getByText("galitz-sample.pdf").first()).toBeVisible();
+  await expect(page.getByText("galitz-sample").first()).toBeVisible();
 
   // 3. Query uploaded PDF on Notebook pane
   if (isMobile) {
@@ -73,7 +73,7 @@ test("Inkwell 3-pane UI, PDF upload, citations & WCAG 2.1 AA audit", async ({ pa
   if (isMobile) {
     await page.getByRole("button", { name: /^Sources/i }).click();
   }
-  await expect(page.getByRole("region", { name: /retrieved sources/i })).toContainText(/galitz-sample\.pdf/i);
+  await expect(page.getByRole("region", { name: /retrieved sources/i })).toContainText(/galitz-sample/i);
 
   // 5. Switch to Expert View & inspect Chunk Inspector + Status
   await page.getByRole("button", { name: /^Expert$/i }).click();

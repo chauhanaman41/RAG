@@ -17,6 +17,8 @@ export interface WorkerChunkRequest {
   fileName?: string;
   text: string;
   blocks?: ParsedBlock[];
+  pageCount?: number | null;
+  charCount?: number;
 }
 
 export interface WorkerChunkResponse {
@@ -78,6 +80,8 @@ export async function buildIngestBatches(req: WorkerChunkRequest): Promise<Worke
     doc_hash: docHash,
     workspace_id: req.workspaceId,
     template,
+    page_count: req.pageCount ?? null,
+    char_count: req.charCount ?? req.text.length,
     total_chunks: chunks.length,
     batch_index: idx,
     total_batches: rawBatches.length,

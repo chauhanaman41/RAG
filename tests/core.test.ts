@@ -277,9 +277,10 @@ describe("@inkwell/core", () => {
     expect(getConfig().pricing.actual_cost_usd).toBe(0);
   });
 
-  it("cleans PDF soft-hyphens & OCR gibberish while keeping valid Markdown tables and linearizing table embeddings", () => {
+  it("cleans PDF soft-hyphens and preserves code blocks and Markdown tables without dropping symbol-heavy lines", () => {
     const dirty = [
       "The pho- tograph was col- lected from a lan- guage corpus.\u0000",
+      "SELECT COUNT(*) FROM events -- SQL comment",
       "~~~|||;;;^^^!!!@@@###$$$%%%&&&***~~~|||",
       "| Line | On-Time % |",
       "| --- | --- |",
@@ -290,7 +291,8 @@ describe("@inkwell/core", () => {
     expect(cleaned).toContain("photograph");
     expect(cleaned).toContain("collected");
     expect(cleaned).toContain("language");
-    expect(cleaned).not.toContain("~~~|||");
+    expect(cleaned).toContain("SELECT COUNT(*) FROM events -- SQL comment");
+    expect(cleaned).toContain("~~~|||");
     expect(cleaned).toContain("| Valley Shuttle | 96.5 |");
 
     const tableOut = chunkDocument({

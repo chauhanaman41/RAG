@@ -9,6 +9,9 @@ build/
 *.tsbuildinfo
 next-env.d.ts
 apps/web/public/pdf.worker.min.mjs
+apps/web/public/cmaps/
+apps/web/public/standard_fonts/
+testdata/*.pdf
 
 # Environment & Secrets
 .env

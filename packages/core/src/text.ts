@@ -1,13 +1,11 @@
 import { stripControlChars } from "./schemas";
 
-const NOISE_SYMBOL_RE = /[~|!;^@#$%&*+=<>\\/`{}\[\]]/g;
-
 /**
- * Cleans PDF/OCR-extracted text before chunking:
- * 1. Unicode NFKC normalization + strip null bytes & control chars.
+ * Cleans extracted document text before chunking while preserving code blocks,
+ * SQL/Python symbols, and Markdown tables:
+ * 1. Unicode NFKC normalization + strip null bytes & C0/C1 control chars.
  * 2. Rejoins soft-hyphenated line breaks (e.g. "col- lected" -> "collected").
- * 3. Drops OCR gibberish lines (>40% noise symbols over 30+ chars, preserving Markdown tables).
- * 4. Collapses excessive whitespace.
+ * 3. Collapses excess horizontal spaces/tabs per line without dropping lines.
  */
 export function cleanExtractedText(raw: string): string {
   const nfkc = stripControlChars(raw.normalize("NFKC")).replace(/\u0000/g, "");
@@ -17,23 +15,19 @@ export function cleanExtractedText(raw: string): string {
 
   const keptLines = dehyphenated
     .split("\n")
-    .map((line) => line.replace(/[ \t]{2,}/g, " ").trimEnd())
-    .filter((line) => {
-      const trimmed = line.trim();
-      if (!trimmed) return true;
-      // Preserve valid Markdown pipe tables
-      if (/^\|.+\|$/.test(trimmed)) return true;
-      if (trimmed.length >= 30) {
-        const noiseCount = (trimmed.match(NOISE_SYMBOL_RE) ?? []).length;
-        if (noiseCount / trimmed.length > 0.4) return false;
-      }
-      return true;
-    });
+    .map((line) => line.replace(/[ \t]{2,}/g, " ").trimEnd());
 
   return keptLines
     .join("\n")
     .replace(/\n{3,}/g, "\n\n")
     .trim();
+}
+
+export function stripFileExtension(fileName: string): string {
+  const trimmed = fileName.trim();
+  if (!trimmed) return "Untitled";
+  const withoutExt = trimmed.replace(/(?!^)\.[^/.\\]+$/, "");
+  return withoutExt || trimmed;
 }
 
 export function normalizeText(text: string): string {
