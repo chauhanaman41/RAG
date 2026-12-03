@@ -45,7 +45,7 @@
       "neurons_per_1m_output": 0,
       "shadow_usd_per_1m_input": 0.1,
       "shadow_usd_per_1m_output": 0.4,
-      "max_tokens": 1024
+      "max_tokens": 2048
     },
     "gemini-2.5-flash": {
       "provider": "gemini",
@@ -54,7 +54,7 @@
       "neurons_per_1m_output": 0,
       "shadow_usd_per_1m_input": 0.15,
       "shadow_usd_per_1m_output": 0.6,
-      "max_tokens": 1024
+      "max_tokens": 2048
     },
     "openai/gpt-oss-120b": {
       "provider": "groq",

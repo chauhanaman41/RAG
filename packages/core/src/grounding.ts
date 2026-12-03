@@ -1,11 +1,36 @@
 import {
   AnswerMetaSchema,
+  StructuredAnswerSchema,
   VizSpecSchema,
   type AnswerMeta,
   type RetrievedSource,
+  type StructuredAnswer,
   type VizSpec
 } from "./schemas";
 import { extractNumbers } from "./text";
+
+export function parseStructuredAnswerJson(rawText: string): StructuredAnswer | null {
+  const trimmed = rawText.trim();
+  if (!trimmed) return null;
+
+  const candidates: string[] = [trimmed];
+  const fenceMatch = trimmed.match(/```(?:json)?\s*([\s\S]*?)```/i);
+  if (fenceMatch && fenceMatch[1]) {
+    candidates.unshift(fenceMatch[1].trim());
+  }
+  const objMatch = trimmed.match(/\{[\s\S]*\}/);
+  if (objMatch && objMatch[0]) {
+    candidates.push(objMatch[0].trim());
+  }
+
+  for (const candidate of candidates) {
+    const parsed = tryParseJson(candidate);
+    if (!parsed || typeof parsed !== "object") continue;
+    const res = StructuredAnswerSchema.safeParse(parsed);
+    if (res.success) return res.data;
+  }
+  return null;
+}
 
 export interface ParsedAnswer {
   markdown: string;

@@ -145,6 +145,29 @@ export function AnswerView({
         </div>
       )}
 
+      {state.sources.length > 0 && (
+        <div style={{ marginTop: 12, paddingTop: 10, borderTop: "1px solid var(--border)" }}>
+          <div className="muted" style={{ fontSize: "0.78rem", marginBottom: 6 }}>
+            Verified citations
+          </div>
+          <div className="pill-row">
+            {state.sources.map((src) => (
+              <button
+                key={src.chunk_id}
+                type="button"
+                className="btn"
+                style={{ minHeight: 32, padding: "2px 10px", fontSize: "0.78rem" }}
+                onClick={() => onSelectCitation(src)}
+              >
+                <span>
+                  [{src.index}] {src.doc_title} (p. {src.page ?? 1})
+                </span>
+              </button>
+            ))}
+          </div>
+        </div>
+      )}
+
       {state.viz && <SketchViz viz={state.viz} grounded={state.vizGrounded} />}
 
       {state.error && (

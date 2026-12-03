@@ -1,28 +1,353 @@
 import {
   buildQueryCacheKey,
   calculateShadowCostUsd,
+  findBestSpan,
   GEO_BLOCK_MESSAGE,
   getConfig,
   isBlockedCountry,
-  parseAnswerOutput,
+  parseStructuredAnswerJson,
   sanitizeErrorMessage,
+  stripFileExtension,
   tokenizeWords,
   validateVizGrounding,
+  VizSpecSchema,
   type QueryRequest,
   type RetrievedSource,
-  type SSEEvent
+  type SSEEvent,
+  type StructuredAnswer
 } from "@inkwell/core";
 import type { ProviderRouter } from "../router";
-import type { LLMClient } from "../types";
+import type { DocumentMeta, LLMClient, StoredDocumentContent } from "../types";
 
-function scorePageMatch(text: string, queryTerms: string[]): number {
-  if (queryTerms.length === 0) return 0.5;
-  const lower = text.toLowerCase();
-  let hits = 0;
-  for (const term of queryTerms) {
-    if (lower.includes(term)) hits++;
+const GROQ_CONTEXT_CHAR_LIMIT = 18_000;
+const GEMINI_CONTEXT_CHAR_LIMIT = 300_000;
+
+class InvalidJsonResponseError extends Error {
+  constructor(message = "Model returned invalid JSON after retry") {
+    super(message);
+    this.name = "InvalidJsonResponseError";
   }
-  return hits / queryTerms.length;
+}
+
+function getHttpStatus(err: unknown): number | undefined {
+  if (err && typeof err === "object" && "status" in err) {
+    const s = (err as { status?: unknown }).status;
+    if (typeof s === "number") return s;
+  }
+  return undefined;
+}
+
+function isQuotaError(err: unknown): boolean {
+  const status = getHttpStatus(err);
+  if (status === 429) return true;
+  const msg = err instanceof Error ? err.message : String(err);
+  return /\b429\b|quota|rate.?limit|resource.?exhausted|too many requests/i.test(msg);
+}
+
+function scorePageMatch(text: string, queryTerms: string[], rawQueryLower: string): number {
+  const lower = text.toLowerCase();
+  let score = 0;
+  if (rawQueryLower.length >= 4 && lower.includes(rawQueryLower)) {
+    score += 5;
+  }
+  for (const term of queryTerms) {
+    if (lower.includes(term)) score += 1;
+  }
+  return score;
+}
+
+interface LoadedWorkspaceDoc {
+  meta: DocumentMeta;
+  content: StoredDocumentContent;
+}
+
+function tryAnswerMetadataQuestion(
+  question: string,
+  docs: LoadedWorkspaceDoc[]
+): { answer: string; citedDocs: LoadedWorkspaceDoc[] } | null {
+  const q = question.trim();
+  const asksPageCount =
+    /\b(?:how\s+many\s+pages|page\s+count|total\s+pages|number\s+of\s+pages)\b/i.test(q);
+  const asksDocList =
+    /^(?:what|which|list|show)\s+(?:all\s+|the\s+)?(?:documents?|files?|docs?|pdfs?)(?:\s+(?:are\s+)?(?:uploaded|loaded|here|in\s+(?:this\s+)?workspace))?\??$/i.test(
+      q
+    ) || /\bhow\s+many\s+(?:documents?|files?|docs?|pdfs?)\b/i.test(q);
+  const asksCharCount =
+    /\b(?:how\s+many\s+char(?:acter)?s|char(?:acter)?\s+count|total\s+char(?:acter)?s|character\s+length)\b/i.test(
+      q
+    );
+
+  if (!asksPageCount && !asksDocList && !asksCharCount) {
+    return null;
+  }
+
+  const qLower = q.toLowerCase();
+  const named = docs.filter((d) => {
+    const t = d.content.title.toLowerCase();
+    return qLower.includes(t) || qLower.includes(stripFileExtension(t));
+  });
+  const targets = named.length > 0 ? named : docs;
+
+  if (asksDocList && !asksPageCount && !asksCharCount) {
+    const lines = docs.map((d, idx) => {
+      const pagesPart =
+        d.content.page_count !== null ? `${d.content.page_count} pages` : "single text";
+      return `${idx + 1}. "${d.content.title}" (${pagesPart}, ${d.content.char_count.toLocaleString()} characters)`;
+    });
+    return {
+      answer: `There ${docs.length === 1 ? "is" : "are"} ${docs.length} document${docs.length === 1 ? "" : "s"} in this workspace:\n${lines.join("\n")}`,
+      citedDocs: docs
+    };
+  }
+
+  if (targets.length === 1) {
+    const d = targets[0]!;
+    const pageStr =
+      d.content.page_count !== null
+        ? `${d.content.page_count} page${d.content.page_count === 1 ? "" : "s"}`
+        : "no page count (text/DOCX file treated as 1 section)";
+    return {
+      answer: `"${d.content.title}" has ${pageStr} and ${d.content.char_count.toLocaleString()} characters.`,
+      citedDocs: [d]
+    };
+  }
+
+  const totalPages = targets.reduce((sum, d) => sum + (d.content.page_count ?? 0), 0);
+  const totalChars = targets.reduce((sum, d) => sum + d.content.char_count, 0);
+  const breakdown = targets
+    .map(
+      (d) =>
+        `- "${d.content.title}": ${d.content.page_count ?? "N/A"} pages, ${d.content.char_count.toLocaleString()} characters`
+    )
+    .join("\n");
+  return {
+    answer: `Across ${targets.length} documents (${totalPages} PDF pages total, ${totalChars.toLocaleString()} characters):\n${breakdown}`,
+    citedDocs: targets
+  };
+}
+
+function buildSystemPrompt(): string {
+  return [
+    "You are Inkwell, a strict document-grounded Q&A assistant.",
+    "RULES:",
+    "1. Answer ONLY from the provided <document> pages. Never use outside knowledge, memory, or assumptions.",
+    "2. Report what the documents literally state. If the documents contain an obvious error (such as an inaccurate number, typo, or invalid code syntax), report accurately what the document says without silently correcting or inventing fixes beyond the source text.",
+    "3. Cite supporting document name (`doc`) and page number (`page`) for every claim in `citations`. Use inline `[1]`, `[2]` markers in `answer` matching the 1-based array index in `citations` (for example, if `citations` has 1 item from page 10, write `[1]` inline, never `[10]`).",
+    "4. If the answer is not in the provided documents, set `\"found\": false`, `\"answer\": \"This isn't covered in your uploaded documents.\"`, `\"citations\": []`, and `\"visual\": null`.",
+    "5. Output strictly valid JSON with NO markdown prose outside JSON, matching this exact schema:",
+    '{"found": boolean, "answer": string, "citations": [{"doc": string, "page": number}], "visual": null}'
+  ].join("\n");
+}
+
+function buildFullWorkspacePrompt(docs: LoadedWorkspaceDoc[], question: string, maxChars: number): string {
+  const parts: string[] = [];
+  let used = 0;
+  for (const { content } of docs) {
+    const pageNums = Object.keys(content.pages).sort((a, b) => Number(a) - Number(b));
+    for (const pNum of pageNums) {
+      const pText = content.pages[pNum] ?? "";
+      if (!pText.trim()) continue;
+      const block = `<document title="${content.title}" page="${pNum}">\n${pText}\n</document>`;
+      if (used + block.length > maxChars && parts.length > 0) break;
+      parts.push(block.slice(0, maxChars));
+      used += block.length;
+    }
+  }
+  return `Documents:\n${parts.join("\n\n")}\n\nQuestion: ${question}`;
+}
+
+function buildKeywordFilteredPrompt(
+  docs: LoadedWorkspaceDoc[],
+  question: string,
+  maxChars: number
+): string {
+  const queryTerms = [...new Set(tokenizeWords(question))];
+  const rawLower = question.trim().toLowerCase();
+  const candidates: Array<{ title: string; page: string; text: string; score: number }> = [];
+
+  for (const { content } of docs) {
+    const pageNums = Object.keys(content.pages).sort((a, b) => Number(a) - Number(b));
+    for (const pNum of pageNums) {
+      const pText = content.pages[pNum] ?? "";
+      if (!pText.trim()) continue;
+      candidates.push({
+        title: content.title,
+        page: pNum,
+        text: pText,
+        score: scorePageMatch(pText, queryTerms, rawLower)
+      });
+    }
+  }
+
+  candidates.sort((a, b) => b.score - a.score || Number(a.page) - Number(b.page));
+  const picked: string[] = [];
+  let used = 0;
+  for (const c of candidates) {
+    const block = `<document title="${c.title}" page="${c.page}">\n${c.text}\n</document>`;
+    if (picked.length > 0 && used + block.length > maxChars) continue;
+    picked.push(picked.length === 0 ? block.slice(0, maxChars) : block);
+    used += block.length;
+    if (used >= maxChars) break;
+  }
+  return `Documents (keyword-matched pages):\n${picked.join("\n\n")}\n\nQuestion: ${question}`;
+}
+
+async function runStructuredJsonCall(
+  llm: LLMClient,
+  systemPrompt: string,
+  userPrompt: string
+): Promise<{
+  parsed: StructuredAnswer;
+  callsUsed: number;
+  usages: Array<{ provider: string; model: string; input_tokens: number; output_tokens: number; reasoning_tokens: number; neurons_used: number }>;
+}> {
+  const usages: Array<{ provider: string; model: string; input_tokens: number; output_tokens: number; reasoning_tokens: number; neurons_used: number }> = [];
+  let callsUsed = 0;
+
+  const collectOnce = async (messages: Array<{ role: "user" | "assistant"; content: string }>) => {
+    callsUsed += 1;
+    let raw = "";
+    for await (const chunk of llm.streamChat({
+      system: systemPrompt,
+      messages,
+      maxTokens: 2048,
+      temperature: 0.1,
+      jsonMode: true
+    })) {
+      if (chunk.delta) raw += chunk.delta;
+      if (chunk.usage) {
+        usages.push({ ...chunk.usage, provider: llm.id, model: llm.model, neurons_used: 0 });
+      }
+    }
+    return raw;
+  };
+
+  const raw1 = await collectOnce([{ role: "user", content: userPrompt }]);
+  const parsed1 = parseStructuredAnswerJson(raw1);
+  if (parsed1) {
+    return { parsed: parsed1, callsUsed, usages };
+  }
+
+  // Malformed JSON: retry once with explicit schema correction
+  const raw2 = await collectOnce([
+    { role: "user", content: userPrompt },
+    { role: "assistant", content: raw1.slice(0, 600) || "{}" },
+    {
+      role: "user",
+      content:
+        'Your previous response was invalid JSON. Output strictly valid JSON with no extra text: {"found": boolean, "answer": string, "citations": [{"doc": string, "page": number}], "visual": null}'
+    }
+  ]);
+  const parsed2 = parseStructuredAnswerJson(raw2);
+  if (parsed2) {
+    return { parsed: parsed2, callsUsed, usages };
+  }
+
+  throw new InvalidJsonResponseError();
+}
+
+function verifyCitations(
+  rawCitations: Array<{ doc: string; page: number }>,
+  docs: LoadedWorkspaceDoc[],
+  query: string
+): { sources: RetrievedSource[]; droppedCount: number; indexMap: Map<number, number> } {
+  const byTitle = new Map<string, LoadedWorkspaceDoc>();
+  for (const d of docs) {
+    const exact = d.content.title.trim().toLowerCase();
+    const stripped = stripFileExtension(d.content.title).trim().toLowerCase();
+    byTitle.set(exact, d);
+    byTitle.set(stripped, d);
+  }
+
+  const seen = new Map<string, number>();
+  const indexMap = new Map<number, number>();
+  const verifiedSources: RetrievedSource[] = [];
+  let droppedCount = 0;
+
+  for (let i = 0; i < rawCitations.length; i++) {
+    const rawIndex = i + 1;
+    const cit = rawCitations[i];
+    if (!cit) continue;
+    const key1 = cit.doc.trim().toLowerCase();
+    const key2 = stripFileExtension(cit.doc).trim().toLowerCase();
+    const matched = byTitle.get(key1) ?? byTitle.get(key2);
+    if (!matched) {
+      droppedCount++;
+      continue;
+    }
+    const pageText = matched.content.pages[String(cit.page)];
+    if (!pageText || !pageText.trim()) {
+      droppedCount++;
+      continue;
+    }
+
+    const dedupKey = `${matched.content.id}::${cit.page}`;
+    const existingIdx = seen.get(dedupKey);
+    if (existingIdx !== undefined) {
+      indexMap.set(rawIndex, existingIdx);
+      continue;
+    }
+    const newIndex = verifiedSources.length + 1;
+    seen.set(dedupKey, newIndex);
+    indexMap.set(rawIndex, newIndex);
+
+    const span = findBestSpan(pageText, query);
+    verifiedSources.push({
+      index: newIndex,
+      chunk_id: `${matched.content.id}::p${cit.page}`,
+      doc_id: matched.content.id,
+      doc_title: matched.content.title,
+      text: pageText,
+      heading_path: [`Page ${cit.page}`],
+      page: cit.page,
+      bbox: null,
+      score: 1,
+      dense_score: 0,
+      sparse_score: 0,
+      rrf_score: 0,
+      rerank_score: null,
+      highlight_start: span.start,
+      highlight_end: span.end,
+      match_type: "retrieved",
+      why: `${matched.content.title}, page ${cit.page}`
+    });
+  }
+
+  if (droppedCount > 0) {
+    console.warn(JSON.stringify({ event: "dropped_invalid_citations", count: droppedCount }));
+  }
+  return { sources: verifiedSources, droppedCount, indexMap };
+}
+
+function remapInlineCitations(
+  answer: string,
+  indexMap: Map<number, number>,
+  rawCount: number,
+  verifiedSources: RetrievedSource[]
+): string {
+  if (rawCount === 0) return answer;
+  const pageCounts = new Map<number, number>();
+  const pageToIndex = new Map<number, number>();
+  for (const s of verifiedSources) {
+    if (typeof s.page === "number") {
+      pageCounts.set(s.page, (pageCounts.get(s.page) ?? 0) + 1);
+      pageToIndex.set(s.page, s.index);
+    }
+  }
+
+  const remapped = answer.replace(/(?<![a-zA-Z0-9_])\[(\d+)\]/g, (full, numStr) => {
+    const n = Number(numStr);
+    if (n < 1) return full;
+    if (n > rawCount) {
+      if (pageCounts.get(n) === 1 && pageToIndex.has(n)) {
+        return `[${pageToIndex.get(n)}]`;
+      }
+      return full;
+    }
+    const mapped = indexMap.get(n);
+    return mapped !== undefined ? `[${mapped}]` : "";
+  });
+  return remapped.replace(/ {2,}/g, " ").replace(/ +([.,;:!?])/g, "$1").trim();
 }
 
 export async function* runQueryPipeline(params: {
@@ -33,28 +358,16 @@ export async function* runQueryPipeline(params: {
   request: QueryRequest;
 }): AsyncIterable<SSEEvent> {
   const { router, sessionId, ip, countryCode, request } = params;
-  const cfg = getConfig();
-  const limits = cfg.limits;
+  const limits = getConfig().limits;
   const startedAt = Date.now();
-  let ttftMs: number | null = null;
-  let llmCallsUsed = 0;
 
   yield { type: "stage.start", stage: "guard", ts: Date.now() };
   if (isBlockedCountry(countryCode)) {
-    yield {
-      type: "error",
-      code: "GEO_BLOCKED",
-      message: GEO_BLOCK_MESSAGE,
-      retryable: false
-    };
+    yield { type: "error", code: "GEO_BLOCKED", message: GEO_BLOCK_MESSAGE, retryable: false };
     return;
   }
 
-  const burst = await router.state.checkSlidingWindow(
-    `burst:q:${ip}`,
-    limits.per_ip.queries_per_min,
-    60
-  );
+  const burst = await router.state.checkSlidingWindow(`burst:q:${ip}`, limits.per_ip.queries_per_min, 60);
   if (!burst.allowed) {
     yield {
       type: "error",
@@ -76,10 +389,10 @@ export async function* runQueryPipeline(params: {
   const workspaceId = workspace?.id ?? request.workspace;
   yield { type: "stage.end", stage: "guard", ms: Date.now() - startedAt, ts: Date.now() };
 
-  const wsDocs = (session?.documents ?? []).filter((d) =>
+  const wsDocsMeta = (session?.documents ?? []).filter((d) =>
     d.workspace_ids.includes(workspaceId)
   );
-  if (wsDocs.length === 0) {
+  if (wsDocsMeta.length === 0) {
     yield {
       type: "router",
       mode: "standard",
@@ -109,80 +422,93 @@ export async function* runQueryPipeline(params: {
     return;
   }
 
-  const retrieveStart = Date.now();
-  yield { type: "stage.start", stage: "retrieve", ts: retrieveStart };
+  const loadStart = Date.now();
+  yield { type: "stage.start", stage: "retrieve", ts: loadStart };
+  const loadedDocs: LoadedWorkspaceDoc[] = [];
+  for (const meta of wsDocsMeta) {
+    const content = await router.state.getDocumentContent(sessionId, meta.id || meta.doc_id);
+    if (content) loadedDocs.push({ meta, content });
+  }
+  yield { type: "stage.end", stage: "retrieve", ms: Date.now() - loadStart, ts: Date.now() };
 
-  const storedContents = await Promise.all(
-    wsDocs.map((d) => router.state.getDocumentContent(sessionId, d.id || d.doc_id))
-  );
-
-  const qTerms = [...new Set(tokenizeWords(request.q))];
-  const pagePassages: Array<{
-    docId: string;
-    docTitle: string;
-    page: number;
-    text: string;
-    score: number;
-  }> = [];
-
-  for (let i = 0; i < wsDocs.length; i++) {
-    const meta = wsDocs[i]!;
-    const content = storedContents[i];
-    if (!content) continue;
-    const pageNums = Object.keys(content.pages).sort((a, b) => Number(a) - Number(b));
-    for (const key of pageNums) {
-      const pText = content.pages[key] ?? "";
-      if (!pText.trim()) continue;
-      pagePassages.push({
-        docId: meta.id || meta.doc_id,
-        docTitle: meta.title || meta.doc_title,
-        page: Number(key),
-        text: pText,
-        score: scorePageMatch(pText, qTerms)
-      });
-    }
+  if (loadedDocs.length === 0) {
+    yield {
+      type: "error",
+      code: "MISSING_CONTENT",
+      message: "Document content could not be loaded from storage. Please re-upload your files.",
+      retryable: true
+    };
+    return;
   }
 
-  const ranked = [...pagePassages].sort((a, b) => b.score - a.score || a.page - b.page);
-  const topPassages = ranked.slice(0, 6);
-  const sources: RetrievedSource[] = topPassages.map((p, idx) => ({
-    index: idx + 1,
-    chunk_id: `${p.docId}::p${p.page}`,
-    doc_id: p.docId,
-    doc_title: p.docTitle,
-    text: p.text,
-    heading_path: [`Page ${p.page}`],
-    page: p.page,
-    bbox: null,
-    score: Number(p.score.toFixed(2)),
-    dense_score: 0,
-    sparse_score: Number(p.score.toFixed(2)),
-    rrf_score: 0,
-    rerank_score: null,
-    highlight_start: 0,
-    highlight_end: Math.min(p.text.length, 200),
-    match_type: "retrieved",
-    why: `page=${p.page}, match=${Math.round(p.score * 100)}%`
-  }));
-  yield { type: "stage.end", stage: "retrieve", ms: Date.now() - retrieveStart, ts: Date.now() };
+  // Deterministic metadata answers (page count, document list, character count) with 0 LLM calls
+  const metadataAns = tryAnswerMetadataQuestion(request.q, loadedDocs);
+  if (metadataAns) {
+    const metaSources: RetrievedSource[] = metadataAns.citedDocs.map((d, idx) => {
+      const p1 = d.content.pages["1"] ?? "";
+      return {
+        index: idx + 1,
+        chunk_id: `${d.content.id}::p1`,
+        doc_id: d.content.id,
+        doc_title: d.content.title,
+        text: p1 || `${d.content.title}: ${d.content.page_count ?? "N/A"} pages, ${d.content.char_count} chars`,
+        heading_path: ["Metadata"],
+        page: 1,
+        bbox: null,
+        score: 1,
+        dense_score: 0,
+        sparse_score: 0,
+        rrf_score: 0,
+        rerank_score: null,
+        highlight_start: 0,
+        highlight_end: Math.min(p1.length, 160),
+        match_type: "retrieved",
+        why: "Stored workspace metadata"
+      };
+    });
+    yield {
+      type: "router",
+      mode: "standard",
+      llm_provider: "metadata",
+      llm_model: "stored-metadata",
+      reranker: "none",
+      degraded_rung: 1
+    };
+    yield { type: "sources", sources: metaSources };
+    yield { type: "answer.delta", delta: metadataAns.answer };
+    yield {
+      type: "done",
+      answerable: "yes",
+      confidence: 1,
+      follow_ups: [],
+      llm_calls_used: 0,
+      actual_cost_usd: 0,
+      shadow_cost_usd: 0,
+      cache_hit: false,
+      degraded_rung: 1,
+      total_ms: Date.now() - startedAt,
+      ttft_ms: Date.now() - startedAt
+    };
+    return;
+  }
 
-  const llmChain = await router.selectLlmChain("standard", 4500);
-  const provisional = llmChain[0];
+  // Exact-hash response cache lookup (when at least one LLM is configured)
+  const primaryModel = router.llms.gemini?.model ?? router.llms.groq?.model ?? "none";
   const cacheKey = await buildQueryCacheKey({
     sessionId,
     workspaceId,
-    docIds: wsDocs.map((d) => d.id || d.doc_id),
+    docIds: loadedDocs.map((d) => d.content.id),
     chunkVersionHash: String(session?.chunk_version ?? 1),
     mode: "standard",
     preset: request.preset,
-    reranker: "direct",
-    llm: provisional?.model ?? "none",
+    reranker: "verified-citations",
+    llm: primaryModel,
     refuseBelow: 0,
     confidentAbove: 1,
     question: request.q
   });
 
-  if (provisional) {
+  if (router.hasConfiguredLlm()) {
     const cached = await router.state.getJson<{ events: SSEEvent[] }>(cacheKey);
     if (cached && Array.isArray(cached.events)) {
       for (const ev of cached.events) {
@@ -196,36 +522,117 @@ export async function* runQueryPipeline(params: {
     }
   }
 
-  if (llmChain.length === 0) {
+  if (!router.hasConfiguredLlm()) {
     yield {
-      type: "router",
-      mode: "standard",
-      llm_provider: "none",
-      llm_model: "none",
-      reranker: "keyword-pages",
-      degraded_rung: 5,
-      banner: "No LLM API keys are configured on this server; showing matched source pages."
+      type: "error",
+      code: "NO_LLM_KEYS",
+      message: "No LLM API keys are configured on this server (GEMINI_API_KEY or GROQ_API_KEY).",
+      retryable: false
     };
-    yield { type: "sources", sources, passages_only: true };
+    return;
+  }
+
+  const genStart = Date.now();
+  yield { type: "stage.start", stage: "generate", ts: genStart };
+
+  const systemPrompt = buildSystemPrompt();
+  const totalWorkspaceChars = loadedDocs.reduce((sum, d) => sum + d.content.char_count, 0);
+
+  let structuredResult: StructuredAnswer | null = null;
+  let activeProviderId = "";
+  let activeModelName = "";
+  let fallbackBanner: string | undefined;
+  let totalCalls = 0;
+  const allUsages: Array<{ provider: string; model: string; input_tokens: number; output_tokens: number; reasoning_tokens: number; neurons_used: number }> = [];
+  let sawQuotaError = false;
+  let lastError: unknown = null;
+
+  // 1. Try Gemini (unless circuit open or key unset)
+  const gemini = router.llms.gemini;
+  if (gemini && !router.isCircuitOpen("llm:gemini")) {
+    try {
+      const geminiPrompt = buildFullWorkspacePrompt(loadedDocs, request.q, GEMINI_CONTEXT_CHAR_LIMIT);
+      const res = await runStructuredJsonCall(gemini, systemPrompt, geminiPrompt);
+      structuredResult = res.parsed;
+      activeProviderId = gemini.id;
+      activeModelName = gemini.model;
+      totalCalls += res.callsUsed;
+      allUsages.push(...res.usages);
+      router.recordSuccess("llm:gemini");
+    } catch (err) {
+      totalCalls += err instanceof InvalidJsonResponseError ? 2 : 1;
+      if (err instanceof InvalidJsonResponseError) {
+        yield { type: "stage.end", stage: "generate", ms: Date.now() - genStart, ts: Date.now() };
+        yield {
+          type: "error",
+          code: "INVALID_JSON",
+          message: "The model returned invalid JSON after retry. Please try again.",
+          retryable: true
+        };
+        return;
+      }
+      if (isQuotaError(err)) sawQuotaError = true;
+      lastError = err;
+      router.recordFailure("llm:gemini");
+    }
+  }
+
+  // 2. Fallback to Groq if Gemini failed (429/5xx) or wasn't configured
+  const groq = router.llms.groq;
+  if (!structuredResult && groq && !router.isCircuitOpen("llm:groq")) {
+    const tpmCheck = await router.state.recordRollingTokens("groq:tpm", 4500, limits.groq.tpm, 60);
+    const tpdUsed = await router.state.getInt(`groq:tpd:${new Date().toISOString().slice(0, 10)}`);
+    if (!tpmCheck.allowed || tpdUsed + 4500 > limits.groq.tpd) {
+      sawQuotaError = true;
+      lastError = new Error("Free quota exhausted on Groq");
+    } else {
+      try {
+        const trimmedForGroq = totalWorkspaceChars > GROQ_CONTEXT_CHAR_LIMIT;
+        const groqPrompt = trimmedForGroq
+          ? buildKeywordFilteredPrompt(loadedDocs, request.q, GROQ_CONTEXT_CHAR_LIMIT)
+          : buildFullWorkspacePrompt(loadedDocs, request.q, GROQ_CONTEXT_CHAR_LIMIT);
+        const res = await runStructuredJsonCall(groq, systemPrompt, groqPrompt);
+        structuredResult = res.parsed;
+        activeProviderId = groq.id;
+        activeModelName = groq.model;
+        totalCalls += res.callsUsed;
+        allUsages.push(...res.usages);
+        for (const u of res.usages) {
+          await router.recordGroqTpd(u.input_tokens + u.output_tokens);
+        }
+        fallbackBanner = trimmedForGroq
+          ? "Limited answer (fallback model)"
+          : "Fallback model (Groq)";
+        router.recordSuccess("llm:groq");
+      } catch (err) {
+        totalCalls += err instanceof InvalidJsonResponseError ? 2 : 1;
+        if (err instanceof InvalidJsonResponseError) {
+          yield { type: "stage.end", stage: "generate", ms: Date.now() - genStart, ts: Date.now() };
+          yield {
+            type: "error",
+            code: "INVALID_JSON",
+            message: "The fallback model returned invalid JSON after retry. Please try again.",
+            retryable: true
+          };
+          return;
+        }
+        if (isQuotaError(err)) sawQuotaError = true;
+        lastError = err;
+        router.recordFailure("llm:groq");
+      }
+    }
+  }
+
+  yield { type: "stage.end", stage: "generate", ms: Date.now() - genStart, ts: Date.now() };
+
+  if (!structuredResult) {
     yield {
-      type: "answer.delta",
-      delta:
-        sources.length > 0
-          ? `Showing top ${sources.length} matched page(s) in the Sources panel.`
-          : "No matched pages found."
-    };
-    yield {
-      type: "done",
-      answerable: "partial",
-      confidence: 0.3,
-      follow_ups: [],
-      llm_calls_used: 0,
-      actual_cost_usd: 0,
-      shadow_cost_usd: 0,
-      cache_hit: false,
-      degraded_rung: 5,
-      total_ms: Date.now() - startedAt,
-      ttft_ms: Date.now() - startedAt
+      type: "error",
+      code: sawQuotaError ? "QUOTA_EXHAUSTED" : "LLM_FAILED",
+      message: sawQuotaError
+        ? "Free quota exhausted, try again later"
+        : sanitizeErrorMessage(lastError, "AI provider temporarily unavailable; please try again."),
+      retryable: true
     };
     return;
   }
@@ -236,114 +643,132 @@ export async function* runQueryPipeline(params: {
     return ev;
   };
 
-  yield rec({ type: "sources", sources });
-  const genStart = Date.now();
-  yield { type: "stage.start", stage: "generate", ts: genStart };
-  llmCallsUsed = 1;
-
-  const docInventory = wsDocs
-    .map(
-      (d) =>
-        `- "${d.title || d.doc_title}" (pages: ${d.page_count ?? "N/A"}, chars: ${d.char_count ?? 0})`
-    )
-    .join("\n");
-  const fullContext = storedContents
-    .map((c) => {
-      if (!c) return "";
-      const pageEntries = Object.keys(c.pages)
-        .sort((a, b) => Number(a) - Number(b))
-        .map((p) => `[Document: ${c.title} | Page ${p}]\n${c.pages[p]}`)
-        .join("\n\n");
-      return pageEntries;
-    })
-    .filter(Boolean)
-    .join("\n\n---\n\n");
-
-  const systemPrompt = [
-    "You are Inkwell, a grounded research assistant.",
-    "Answer ONLY using the provided documents and document inventory.",
-    "Cite supporting sources inline using [1], [2], etc. matching the source numbers provided.",
-    "If the answer is not in the provided documents, state clearly that it is not found in the uploaded documents.",
-    'End with a fenced ```json block: {"answerable":"yes|partial|no","confidence":0.0-1.0,"follow_ups":[]}.'
-  ].join("\n");
-
-  const srcList = sources
-    .map((s) => `<source index="${s.index}" doc="${s.doc_title}" page="${s.page}">\n${s.text.slice(0, 1200)}\n</source>`)
-    .join("\n\n");
-
-  const userPrompt = `Workspace Documents Metadata:\n${docInventory}\n\nIndexed Source References:\n${srcList}\n\nFull Workspace Text:\n${fullContext.slice(0, 180_000)}\n\nQuestion: ${request.q}`;
-
-  let rawAnswer = "";
-  let streamed = false;
-  let activeLlm: LLMClient | null = null;
-  const usages: Array<{ provider: string; model: string; input_tokens: number; output_tokens: number; reasoning_tokens: number; neurons_used: number }> = [];
-
-  for (const llm of llmChain) {
-    try {
-      activeLlm = llm;
-      for await (const chunk of llm.streamChat({
-        system: systemPrompt,
-        messages: [{ role: "user", content: userPrompt }],
-        maxTokens: 1200,
-        temperature: 0.2
-      })) {
-        if (chunk.delta) {
-          if (!streamed) {
-            ttftMs = Date.now() - startedAt;
-            streamed = true;
-            yield rec({
-              type: "router",
-              mode: "standard",
-              llm_provider: llm.id,
-              llm_model: llm.model,
-              reranker: "direct",
-              degraded_rung: 1
-            });
-          }
-          rawAnswer += chunk.delta;
-          yield rec({ type: "answer.delta", delta: chunk.delta });
-        }
-        if (chunk.usage) {
-          const item = { ...chunk.usage, provider: llm.id, model: llm.model, neurons_used: 0 };
-          usages.push(item);
-          yield rec({ type: "usage", usage: item });
-        }
-      }
-      router.recordSuccess(`llm:${llm.id}`);
-      break;
-    } catch {
-      router.recordFailure(`llm:${llm.id}`);
-      if (streamed) break;
-    }
+  for (const u of allUsages) {
+    yield rec({ type: "usage", usage: u });
   }
 
-  yield { type: "stage.end", stage: "generate", ms: Date.now() - genStart, ts: Date.now() };
-  if (!activeLlm || !streamed) {
-    yield {
-      type: "error",
-      code: "LLM_FAILED",
-      message: sanitizeErrorMessage(new Error("LLM provider failed or quota exhausted")),
-      retryable: true
+  if (!structuredResult.found) {
+    yield rec({
+      type: "router",
+      mode: "standard",
+      llm_provider: activeProviderId,
+      llm_model: activeModelName,
+      reranker: "verified-citations",
+      degraded_rung: 1,
+      banner: fallbackBanner
+    });
+    yield rec({ type: "sources", sources: [] });
+    yield rec({
+      type: "answer.delta",
+      delta: "This isn't covered in your uploaded documents."
+    });
+    const doneEv: SSEEvent = {
+      type: "done",
+      answerable: "no",
+      confidence: 1,
+      follow_ups: [],
+      llm_calls_used: totalCalls,
+      actual_cost_usd: 0,
+      shadow_cost_usd: calculateShadowCostUsd(allUsages),
+      cache_hit: false,
+      degraded_rung: 1,
+      total_ms: Date.now() - startedAt,
+      ttft_ms: Date.now() - startedAt
     };
+    yield rec(doneEv);
+    await router.state.setJson(cacheKey, { events: cacheable }, limits.payload_bounds.cache_ttl_seconds);
     return;
   }
 
-  const parsed = parseAnswerOutput(rawAnswer);
-  if (parsed.viz && validateVizGrounding(parsed.viz, sources).grounded) {
-    yield rec({ type: "viz", viz: parsed.viz, grounded: true });
+  // Server citation verification: verify doc & page exist, drop invalid citations
+  const { sources: verifiedSources, indexMap } = verifyCitations(
+    structuredResult.citations,
+    loadedDocs,
+    request.q
+  );
+  const verifiedAnswer = remapInlineCitations(
+    structuredResult.answer,
+    indexMap,
+    structuredResult.citations.length,
+    verifiedSources
+  );
+
+  if (verifiedSources.length === 0) {
+    const unverifiedBanner =
+      "Unverified answer: no valid document or page citation matched your uploaded sources.";
+    yield rec({
+      type: "router",
+      mode: "standard",
+      llm_provider: activeProviderId,
+      llm_model: activeModelName,
+      reranker: "verified-citations",
+      degraded_rung: 1,
+      banner: fallbackBanner ? `${fallbackBanner} · ${unverifiedBanner}` : unverifiedBanner
+    });
+    yield rec({ type: "sources", sources: [] });
+    yield rec({
+      type: "answer.delta",
+      delta: `Unverified (no valid citation confirmed in your uploaded documents):\n\n${verifiedAnswer}`
+    });
+    yield rec({ type: "verify", checks: [], unchecked: true });
+    const doneEv: SSEEvent = {
+      type: "done",
+      answerable: "partial",
+      confidence: 0.2,
+      follow_ups: [],
+      llm_calls_used: totalCalls,
+      actual_cost_usd: 0,
+      shadow_cost_usd: calculateShadowCostUsd(allUsages),
+      cache_hit: false,
+      degraded_rung: 1,
+      total_ms: Date.now() - startedAt,
+      ttft_ms: Date.now() - startedAt
+    };
+    yield rec(doneEv);
+    return;
   }
+
+  yield rec({
+    type: "router",
+    mode: "standard",
+    llm_provider: activeProviderId,
+    llm_model: activeModelName,
+    reranker: "verified-citations",
+    degraded_rung: 1,
+    banner: fallbackBanner
+  });
+  yield rec({ type: "sources", sources: verifiedSources });
+  yield rec({ type: "answer.delta", delta: verifiedAnswer });
+
+  if (structuredResult.visual) {
+    const vizRes = VizSpecSchema.safeParse(structuredResult.visual);
+    if (vizRes.success) {
+      const grounding = validateVizGrounding(vizRes.data, verifiedSources);
+      if (grounding.grounded) {
+        yield rec({ type: "viz", viz: vizRes.data, grounded: true });
+      } else {
+        console.warn(
+          JSON.stringify({
+            event: "viz_dropped_ungrounded",
+            ungrounded_numbers: grounding.ungroundedNumbers
+          })
+        );
+      }
+    }
+  }
+
   const doneEv: SSEEvent = {
     type: "done",
-    answerable: parsed.meta.answerable,
-    confidence: parsed.meta.confidence,
+    answerable: "yes",
+    confidence: 1,
     follow_ups: [],
-    llm_calls_used: llmCallsUsed,
+    llm_calls_used: totalCalls,
     actual_cost_usd: 0,
-    shadow_cost_usd: calculateShadowCostUsd(usages),
+    shadow_cost_usd: calculateShadowCostUsd(allUsages),
     cache_hit: false,
     degraded_rung: 1,
     total_ms: Date.now() - startedAt,
-    ttft_ms: ttftMs
+    ttft_ms: Date.now() - startedAt
   };
   yield rec(doneEv);
   await router.state.setJson(cacheKey, { events: cacheable }, limits.payload_bounds.cache_ttl_seconds);

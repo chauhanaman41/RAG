@@ -211,6 +211,20 @@ export const AnswerMetaSchema = z.object({
 });
 export type AnswerMeta = z.infer<typeof AnswerMetaSchema>;
 
+export const StructuredCitationSchema = z.object({
+  doc: z.string().trim().min(1),
+  page: z.coerce.number().int().positive()
+});
+export type StructuredCitation = z.infer<typeof StructuredCitationSchema>;
+
+export const StructuredAnswerSchema = z.object({
+  found: z.boolean(),
+  answer: z.string(),
+  citations: z.array(StructuredCitationSchema).default([]),
+  visual: z.unknown().nullable().optional().default(null)
+});
+export type StructuredAnswer = z.infer<typeof StructuredAnswerSchema>;
+
 export const WorkspaceActionSchema = z.discriminatedUnion("action", [
   z.object({
     action: z.literal("create"),

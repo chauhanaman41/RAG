@@ -34,7 +34,30 @@ async function collectQuery(
   return out;
 }
 
-describe("Unified ingest, Redis persistence, per-browser workspace isolation, and LLM fallback", () => {
+function makeMockLlm(
+  id: LLMClient["id"],
+  model: string,
+  handler: (prompt: string, attempt: number) => string | Promise<string>
+): LLMClient {
+  let attempt = 0;
+  return {
+    id,
+    model,
+    supportsMode: () => true,
+    async *streamChat(opts) {
+      attempt += 1;
+      const lastUser = [...opts.messages].reverse().find((m) => m.role === "user")?.content ?? "";
+      const out = await handler(lastUser, attempt);
+      yield { delta: out };
+      yield {
+        done: true,
+        usage: { input_tokens: 120, output_tokens: 24, reasoning_tokens: 0 }
+      };
+    }
+  };
+}
+
+describe("Milestone 3-4: Unified ingest, Redis persistence, grounded JSON answers, citations & fallbacks", () => {
   it("persists session metadata and per-page documents into Redis with 7-day TTL and refreshes TTL on touch", async () => {
     const kv = new Map<string, string>();
     const cmds: Array<Array<string | number>> = [];
@@ -94,7 +117,6 @@ describe("Unified ingest, Redis persistence, per-browser workspace isolation, an
       expect(kv.has(docKey)).toBe(true);
       expect(cmds.some((c) => c[0] === "SET" && c[1] === docKey && c.includes(604800))).toBe(true);
 
-      // Simulate returning a day later after hourly debounce cleared
       kv.delete("touch:sess_redis");
       await redis.touchSession("sess_redis", 7, 3600);
       expect(cmds.some((c) => c[0] === "EXPIRE" && c[1] === docKey && c[2] === 604800)).toBe(true);
@@ -118,7 +140,6 @@ describe("Unified ingest, Redis persistence, per-browser workspace isolation, an
     });
     expect(resA.ok).toBe(true);
 
-    // Same text in Browser B creates its own document without seeing Browser A
     const resB = await runUnifiedIngest({
       router,
       sessionId: "browser_b",
@@ -133,7 +154,6 @@ describe("Unified ingest, Redis persistence, per-browser workspace isolation, an
     expect(resB.ok).toBe(true);
     expect(resB.deduplicated).toBe(false);
 
-    // Re-uploading exact content in Browser A flags deduplicated: true
     const dupA = await runUnifiedIngest({
       router,
       sessionId: "browser_a",
@@ -149,7 +169,6 @@ describe("Unified ingest, Redis persistence, per-browser workspace isolation, an
     expect(dupA.deduplicated).toBe(true);
     expect(dupA.message).toContain("Already uploaded");
 
-    // Adding a second doc pushing total past 300,000 chars is rejected cleanly with 413
     const big = await runUnifiedIngest({
       router,
       sessionId: "browser_a",
@@ -166,51 +185,353 @@ describe("Unified ingest, Redis persistence, per-browser workspace isolation, an
     expect(big.message).toContain("300,000");
   });
 
-  it("answers directly from stored Redis pages, falls back Gemini -> Groq, and caches repeated queries", async () => {
-    const failingGemini: LLMClient = {
-      id: "gemini",
-      model: "gemini-2.5-flash",
-      supportsMode: () => true,
-      async *streamChat() {
-        throw new Error("Gemini HTTP 429: quota exhausted");
-      }
-    };
-    const groqOk: LLMClient = {
-      id: "groq",
-      model: "openai/gpt-oss-120b",
-      supportsMode: () => true,
-      async *streamChat() {
-        yield { delta: "Watermarks bound late events [1]." };
-        yield {
-          done: true,
-          usage: { input_tokens: 100, output_tokens: 12, reasoning_tokens: 0 }
-        };
-      }
-    };
+  it("returns grounded answer with verified doc+page citations (found: true) and caches repeats", async () => {
+    let calls = 0;
+    const gemini = makeMockLlm("gemini", "gemini-2.5-flash", () => {
+      calls += 1;
+      return JSON.stringify({
+        found: true,
+        answer: "Watermarks bound late events using `eventTime - threshold` [1].",
+        citations: [{ doc: "Streaming Guide.pdf", page: 2 }],
+        visual: null
+      });
+    });
 
-    const router = new ProviderRouter({ llms: { gemini: failingGemini, groq: groqOk } });
+    const router = new ProviderRouter({ llms: { gemini } });
     await runUnifiedIngest({
       router,
-      sessionId: "sess_q",
+      sessionId: "sess_found",
       ip: "127.0.0.1",
       input: {
         title: "Streaming Guide.pdf",
         workspace_id: "default",
-        text: "Watermarks bound event-time lateness.",
-        page_count: 1,
-        pages: { "1": "Watermarks bound event-time lateness." },
+        text: "Intro\nWatermarks bound late events.",
+        page_count: 2,
+        pages: { "1": "Intro", "2": "Watermarks bound late events." },
         source_type: "pdf"
       }
     });
 
-    const evs1 = await collectQuery(router, "How do watermarks work?", "sess_q");
+    const evs1 = await collectQuery(router, "How do watermarks work?", "sess_found");
+    const sourcesEv = evs1.find((e) => e.type === "sources");
+    const deltas = evs1.filter((e) => e.type === "answer.delta").map((e) => e.delta).join("");
     const done1 = evs1.find((e) => e.type === "done");
-    const routerEv = evs1.find((e) => e.type === "router");
-    expect(routerEv && routerEv.type === "router" && routerEv.llm_provider).toBe("groq");
-    expect(done1 && done1.type === "done" && done1.cache_hit).toBe(false);
 
-    const evs2 = await collectQuery(router, "How do watermarks work?", "sess_q");
+    expect(calls).toBe(1);
+    expect(sourcesEv && sourcesEv.type === "sources" ? sourcesEv.sources.length : 0).toBe(1);
+    expect(sourcesEv && sourcesEv.type === "sources" ? sourcesEv.sources[0]?.doc_title : "").toBe("Streaming Guide");
+    expect(sourcesEv && sourcesEv.type === "sources" ? sourcesEv.sources[0]?.page : 0).toBe(2);
+    expect(deltas).toContain("Watermarks bound late events");
+    expect(done1 && done1.type === "done" && done1.answerable).toBe("yes");
+    expect(done1 && done1.type === "done" && done1.llm_calls_used).toBe(1);
+
+    const evs2 = await collectQuery(router, "How do watermarks work?", "sess_found");
     const done2 = evs2.find((e) => e.type === "done");
+    expect(calls).toBe(1);
     expect(done2 && done2.type === "done" && done2.cache_hit).toBe(true);
+  });
+
+  it("refuses with exact no-coverage message and empty citations when found is false", async () => {
+    const gemini = makeMockLlm("gemini", "gemini-2.5-flash", () =>
+      JSON.stringify({
+        found: false,
+        answer: "Some ignored hallucinated text [1].",
+        citations: [{ doc: "Streaming Guide.pdf", page: 1 }],
+        visual: null
+      })
+    );
+
+    const router = new ProviderRouter({ llms: { gemini } });
+    await runUnifiedIngest({
+      router,
+      sessionId: "sess_not_found",
+      ip: "127.0.0.1",
+      input: {
+        title: "Streaming Guide.pdf",
+        workspace_id: "default",
+        text: "Apache Spark Structured Streaming overview.",
+        page_count: 1,
+        pages: { "1": "Apache Spark Structured Streaming overview." },
+        source_type: "pdf"
+      }
+    });
+
+    const evs = await collectQuery(router, "What is the recipe for tiramisu?", "sess_not_found");
+    const sourcesEv = evs.find((e) => e.type === "sources");
+    const deltas = evs.filter((e) => e.type === "answer.delta").map((e) => e.delta).join("");
+    const done = evs.find((e) => e.type === "done");
+
+    expect(sourcesEv && sourcesEv.type === "sources" ? sourcesEv.sources : null).toEqual([]);
+    expect(deltas).toBe("This isn't covered in your uploaded documents.");
+    expect(done && done.type === "done" && done.answerable).toBe("no");
+  });
+
+  it("drops invalid citations (remapping valid inline markers) and flags answer unverified when 0 valid remain", async () => {
+    const geminiPartialDrop = makeMockLlm("gemini", "gemini-2.5-flash", () =>
+      JSON.stringify({
+        found: true,
+        answer: "Invented claim [1]. Valid point from arr[1] and page 2 [2].",
+        citations: [
+          { doc: "nonexistent.pdf", page: 99 },
+          { doc: "Streaming Guide.pdf", page: 2 }
+        ],
+        visual: null
+      })
+    );
+
+    const router1 = new ProviderRouter({ llms: { gemini: geminiPartialDrop } });
+    await runUnifiedIngest({
+      router: router1,
+      sessionId: "sess_cit_drop",
+      ip: "127.0.0.1",
+      input: {
+        title: "Streaming Guide.pdf",
+        workspace_id: "default",
+        text: "Page 1\nPage 2 content with arr[1].",
+        page_count: 2,
+        pages: { "1": "Page 1", "2": "Page 2 content with arr[1]." },
+        source_type: "pdf"
+      }
+    });
+
+    const evs1 = await collectQuery(router1, "Tell me about page 2", "sess_cit_drop");
+    const sources1 = evs1.find((e) => e.type === "sources");
+    const text1 = evs1.filter((e) => e.type === "answer.delta").map((e) => e.delta).join("");
+    expect(sources1 && sources1.type === "sources" ? sources1.sources.length : 0).toBe(1);
+    expect(sources1 && sources1.type === "sources" ? sources1.sources[0]?.index : 0).toBe(1);
+    expect(sources1 && sources1.type === "sources" ? sources1.sources[0]?.page : 0).toBe(2);
+    // [1] (invalid) stripped, arr[1] preserved, [2] remapped to [1]
+    expect(text1).toContain("arr[1] and page 2 [1].");
+    expect(text1).not.toContain("claim [1]");
+
+    // Now test 0 remaining valid citations when found === true -> marked unverified
+    const geminiAllInvalid = makeMockLlm("gemini", "gemini-2.5-flash", () =>
+      JSON.stringify({
+        found: true,
+        answer: "Hallucinated claim [1].",
+        citations: [{ doc: "Streaming Guide.pdf", page: 42 }],
+        visual: null
+      })
+    );
+    const router2 = new ProviderRouter({ llms: { gemini: geminiAllInvalid } });
+    await runUnifiedIngest({
+      router: router2,
+      sessionId: "sess_cit_zero",
+      ip: "127.0.0.1",
+      input: {
+        title: "Streaming Guide.pdf",
+        workspace_id: "default",
+        text: "Only page 1 exists.",
+        page_count: 1,
+        pages: { "1": "Only page 1 exists." },
+        source_type: "pdf"
+      }
+    });
+
+    const evs2 = await collectQuery(router2, "What is on page 42?", "sess_cit_zero");
+    const routerEv2 = evs2.find((e) => e.type === "router");
+    const sources2 = evs2.find((e) => e.type === "sources");
+    const text2 = evs2.filter((e) => e.type === "answer.delta").map((e) => e.delta).join("");
+    const done2 = evs2.find((e) => e.type === "done");
+
+    expect(sources2 && sources2.type === "sources" ? sources2.sources : null).toEqual([]);
+    expect(routerEv2 && routerEv2.type === "router" ? routerEv2.banner : "").toContain("Unverified");
+    expect(text2).toContain("Unverified (no valid citation confirmed in your uploaded documents)");
+    expect(done2 && done2.type === "done" && done2.answerable).toBe("partial");
+  });
+
+  it("answers metadata questions (page count, doc list, char count) from stored metadata with 0 LLM calls", async () => {
+    const throwingLlm: LLMClient = {
+      id: "gemini",
+      model: "gemini-2.5-flash",
+      supportsMode: () => true,
+      async *streamChat() {
+        throw new Error("LLM MUST NOT BE CALLED FOR METADATA QUESTIONS");
+      }
+    };
+
+    const router = new ProviderRouter({ llms: { gemini: throwingLlm } });
+    await runUnifiedIngest({
+      router,
+      sessionId: "sess_meta",
+      ip: "127.0.0.1",
+      input: {
+        title: "big_data_notes.pdf",
+        workspace_id: "default",
+        text: "Alpha".repeat(100),
+        page_count: 11,
+        pages: { "1": "Alpha", "11": "Omega" },
+        source_type: "pdf"
+      }
+    });
+
+    for (const q of [
+      "How many pages is this document?",
+      "List the documents in this workspace",
+      "What is the character count?"
+    ]) {
+      const evs = await collectQuery(router, q, "sess_meta");
+      const routerEv = evs.find((e) => e.type === "router");
+      const doneEv = evs.find((e) => e.type === "done");
+      const text = evs.filter((e) => e.type === "answer.delta").map((e) => e.delta).join("");
+
+      expect(routerEv && routerEv.type === "router" && routerEv.llm_provider).toBe("metadata");
+      expect(doneEv && doneEv.type === "done" && doneEv.llm_calls_used).toBe(0);
+      expect(text).toContain("big_data_notes");
+      expect(text).toContain("11");
+    }
+  });
+
+  it("falls back Gemini 429 -> Groq and filters keyword pages with Limited answer banner when > 18,000 chars", async () => {
+    const quotaGemini: LLMClient = {
+      id: "gemini",
+      model: "gemini-2.5-flash",
+      supportsMode: () => true,
+      async *streamChat() {
+        const err = new Error("Gemini HTTP 429: quota exhausted") as Error & { status?: number };
+        err.status = 429;
+        throw err;
+      }
+    };
+
+    let capturedGroqPrompt = "";
+    const groqOk = makeMockLlm("groq", "llama-3.3-70b-versatile", (prompt) => {
+      capturedGroqPrompt = prompt;
+      return JSON.stringify({
+        found: true,
+        answer: "Spark checkpointing persists offsets on page 2 [1].",
+        citations: [{ doc: "Big Manual.pdf", page: 2 }],
+        visual: null
+      });
+    });
+
+    const router = new ProviderRouter({ llms: { gemini: quotaGemini, groq: groqOk } });
+    const filler1 = "irrelevant padding text ".repeat(500); // ~12,000 chars
+    const targetPage2 = "Spark checkpointing persists offsets reliably to HDFS.";
+    const filler3 = "more unrelated appendix notes ".repeat(500); // ~15,000 chars (>27k total)
+
+    await runUnifiedIngest({
+      router,
+      sessionId: "sess_groq_trim",
+      ip: "127.0.0.1",
+      input: {
+        title: "Big Manual.pdf",
+        workspace_id: "default",
+        text: `${filler1}\n${targetPage2}\n${filler3}`,
+        page_count: 3,
+        pages: { "1": filler1, "2": targetPage2, "3": filler3 },
+        source_type: "pdf"
+      }
+    });
+
+    const evs = await collectQuery(router, "How does Spark checkpointing work?", "sess_groq_trim");
+    const routerEv = evs.find((e) => e.type === "router");
+    const doneEv = evs.find((e) => e.type === "done");
+
+    expect(routerEv && routerEv.type === "router" ? routerEv.llm_provider : "").toBe("groq");
+    expect(routerEv && routerEv.type === "router" ? routerEv.banner : "").toBe("Limited answer (fallback model)");
+    expect(capturedGroqPrompt).toContain("keyword-matched pages");
+    expect(capturedGroqPrompt).toContain("Spark checkpointing persists offsets");
+    expect(doneEv && doneEv.type === "done" && doneEv.answerable).toBe("yes");
+  });
+
+  it("returns 'Free quota exhausted, try again later' with no fake answer when both Gemini and Groq hit 429", async () => {
+    const quotaError = (label: string) => {
+      const err = new Error(`${label} HTTP 429: Resource exhausted`) as Error & { status?: number };
+      err.status = 429;
+      return err;
+    };
+
+    const quotaGemini: LLMClient = {
+      id: "gemini",
+      model: "gemini-2.5-flash",
+      supportsMode: () => true,
+      async *streamChat() {
+        throw quotaError("Gemini");
+      }
+    };
+    const quotaGroq: LLMClient = {
+      id: "groq",
+      model: "llama-3.3-70b-versatile",
+      supportsMode: () => true,
+      async *streamChat() {
+        throw quotaError("Groq");
+      }
+    };
+
+    const router = new ProviderRouter({ llms: { gemini: quotaGemini, groq: quotaGroq } });
+    await runUnifiedIngest({
+      router,
+      sessionId: "sess_both_429",
+      ip: "127.0.0.1",
+      input: {
+        title: "Notes.txt",
+        workspace_id: "default",
+        text: "Hive VARCHAR length is documented here.",
+        source_type: "txt"
+      }
+    });
+
+    const evs = await collectQuery(router, "What is Hive VARCHAR length?", "sess_both_429");
+    const errEv = evs.find((e) => e.type === "error");
+    const deltas = evs.filter((e) => e.type === "answer.delta");
+    const sourcesEv = evs.find((e) => e.type === "sources");
+
+    expect(errEv && errEv.type === "error" ? errEv.code : "").toBe("QUOTA_EXHAUSTED");
+    expect(errEv && errEv.type === "error" ? errEv.message : "").toBe("Free quota exhausted, try again later");
+    expect(deltas.length).toBe(0);
+    expect(sourcesEv).toBeUndefined();
+  });
+
+  it("retries once on malformed JSON and returns a clear error if retry also outputs invalid JSON", async () => {
+    const geminiRecovers = makeMockLlm("gemini", "gemini-2.5-flash", (_prompt, attempt) => {
+      if (attempt === 1) return "Here is your answer in plain text instead of JSON!";
+      return JSON.stringify({
+        found: true,
+        answer: "Recovered on retry [1].",
+        citations: [{ doc: "Guide.txt", page: 1 }],
+        visual: null
+      });
+    });
+
+    const routerOk = new ProviderRouter({ llms: { gemini: geminiRecovers } });
+    await runUnifiedIngest({
+      router: routerOk,
+      sessionId: "sess_retry_ok",
+      ip: "127.0.0.1",
+      input: {
+        title: "Guide.txt",
+        workspace_id: "default",
+        text: "Important fact on line 1.",
+        source_type: "txt"
+      }
+    });
+
+    const evsOk = await collectQuery(routerOk, "What is the fact?", "sess_retry_ok");
+    const doneOk = evsOk.find((e) => e.type === "done");
+    const textOk = evsOk.filter((e) => e.type === "answer.delta").map((e) => e.delta).join("");
+    expect(textOk).toBe("Recovered on retry [1].");
+    expect(doneOk && doneOk.type === "done" ? doneOk.llm_calls_used : 0).toBe(2);
+
+    const geminiAlwaysBroken = makeMockLlm("gemini", "gemini-2.5-flash", () => "{broken json!!!");
+    const routerFail = new ProviderRouter({ llms: { gemini: geminiAlwaysBroken } });
+    await runUnifiedIngest({
+      router: routerFail,
+      sessionId: "sess_retry_fail",
+      ip: "127.0.0.1",
+      input: {
+        title: "Guide.txt",
+        workspace_id: "default",
+        text: "Important fact on line 1.",
+        source_type: "txt"
+      }
+    });
+
+    const evsFail = await collectQuery(routerFail, "What is the fact?", "sess_retry_fail");
+    const errFail = evsFail.find((e) => e.type === "error");
+    const deltasFail = evsFail.filter((e) => e.type === "answer.delta");
+    expect(errFail && errFail.type === "error" ? errFail.code : "").toBe("INVALID_JSON");
+    expect(errFail && errFail.type === "error" ? errFail.message : "").toContain("invalid JSON");
+    expect(deltasFail.length).toBe(0);
   });
 });

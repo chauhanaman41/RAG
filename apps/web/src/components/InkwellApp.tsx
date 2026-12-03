@@ -357,8 +357,8 @@ export function InkwellApp() {
       body: JSON.stringify({
         q: trimmed,
         workspace: activeWsId,
-        thread: activeWs?.mode ?? "ask",
-        history: activeWs?.mode === "chat" ? chatHistory.slice(-8) : [],
+        thread: "ask",
+        history: [],
         preset: activePreset,
         pinned_doc_ids: pinnedDocIds,
         params: labParams,
@@ -409,13 +409,6 @@ export function InkwellApp() {
     }
 
     dispatch({ type: "finish" });
-    if (activeWs?.mode === "chat" && fullAnswer) {
-      setChatHistory((prev) => [
-        ...prev.slice(-6),
-        { role: "user", content: trimmed },
-        { role: "assistant", content: fullAnswer.slice(0, 800) }
-      ]);
-    }
     return { ms: doneMs, calls: doneCalls, topScore };
   };
 

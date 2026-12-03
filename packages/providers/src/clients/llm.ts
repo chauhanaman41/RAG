@@ -43,7 +43,7 @@ export class GeminiLLMClient implements LLMClient {
   }
 
   async *streamChat(req: LLMChatRequest): AsyncIterable<LLMStreamChunk> {
-    const maxOutputTokens = Math.min(req.maxTokens, getModelMaxTokens(this.model, 1024));
+    const maxOutputTokens = Math.min(req.maxTokens, getModelMaxTokens(this.model, 2048));
     const url = `https://generativelanguage.googleapis.com/v1beta/models/${this.model}:streamGenerateContent?alt=sse`;
 
     const res = await fetch(url, {
@@ -68,7 +68,9 @@ export class GeminiLLMClient implements LLMClient {
 
     if (!res.ok || !res.body) {
       const errText = await res.text().catch(() => "");
-      throw new Error(`Gemini HTTP ${res.status}: ${errText.slice(0, 200)}`);
+      const err = new Error(`Gemini HTTP ${res.status}: ${errText.slice(0, 200)}`);
+      (err as Error & { status?: number }).status = res.status;
+      throw err;
     }
 
     let inputTokens = estimateTokens(req.system + req.messages.map((m) => m.content).join("\n"));
@@ -155,7 +157,9 @@ export class GroqLLMClient implements LLMClient {
 
     if (!res.ok || !res.body) {
       const errText = await res.text().catch(() => "");
-      throw new Error(`Groq HTTP ${res.status}: ${errText.slice(0, 200)}`);
+      const err = new Error(`Groq HTTP ${res.status}: ${errText.slice(0, 200)}`);
+      (err as Error & { status?: number }).status = res.status;
+      throw err;
     }
 
     let inputTokens = estimateTokens(req.system + req.messages.map((m) => m.content).join("\n"));

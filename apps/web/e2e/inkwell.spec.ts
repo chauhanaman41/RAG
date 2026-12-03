@@ -31,9 +31,10 @@ function buildMinimalPdfBuffer(lineText: string): Buffer {
 const BIG_DATA_PDF = path.resolve(__dirname, "../../../testdata/big_data_analytics_syllabus_deepdive_qa.pdf");
 const UNIT_6_PDF = path.resolve(__dirname, "../../../testdata/Unit 6 and 7.pdf");
 
-test("Milestone 3: PDF ingest (scanned negative check + Big Data PDF persistence across reload), dedup, query & WCAG", async ({
+test("Milestone 3-4: PDF ingest (scanned negative + Big Data persistence), metadata, cited answer, refusal & WCAG", async ({
   page
 }, testInfo) => {
+  test.setTimeout(60_000);
   await page.goto("/");
 
   // 1. Privacy notice on first load
@@ -106,20 +107,50 @@ test("Milestone 3: PDF ingest (scanned negative check + Big Data PDF persistence
   await expect(page.getByText("Workspace Docs (1)")).toBeVisible({ timeout: 15_000 });
   await expect(page.getByText(expectedTitle).first()).toBeVisible();
 
-  // 6. Ask a question and verify answer / sources
+  // 6. Metadata question (0 LLM calls)
   if (isMobile) {
     await page.getByRole("button", { name: /^Notebook$/i }).click();
   }
-  await page
-    .getByRole("textbox", { name: "Question" })
-    .fill(hasBigDataPdf ? "What does the Big Data document say about watermarks?" : "What is the author name in galitz-sample?");
-  await page.getByRole("button", { name: /^ask$/i }).click();
-  await expect(page.getByRole("region", { name: /^answer$/i })).toBeVisible({ timeout: 25_000 });
+  const askInput = page.getByRole("textbox", { name: "Question" });
+  const answerRegion = page.getByRole("region", { name: /^answer$/i });
 
-  if (isMobile) {
-    await page.getByRole("button", { name: /^Sources/i }).click();
+  await askInput.fill("How many pages is this document?");
+  await page.getByRole("button", { name: /^ask$/i }).click();
+  await expect(answerRegion).toBeVisible({ timeout: 25_000 });
+  if (hasBigDataPdf) {
+    await expect(answerRegion).toContainText(/11 pages/i, { timeout: 15_000 });
+  } else {
+    await expect(answerRegion).toContainText(/1 page/i, { timeout: 15_000 });
   }
-  await expect(page.getByRole("region", { name: /retrieved sources/i })).toContainText(expectedTitle);
+
+  // 7. Grounded question with page citation + out-of-scope refusal on Big Data PDF
+  if (hasBigDataPdf) {
+    await askInput.fill("What does the document say about watermarks?");
+    await page.getByRole("button", { name: /^ask$/i }).click();
+    await expect(answerRegion).not.toContainText(/11 pages and/i, { timeout: 15_000 });
+    await expect(answerRegion).toContainText(/watermark/i, { timeout: 30_000 });
+    await expect(answerRegion).toContainText(expectedTitle, { timeout: 15_000 });
+    await expect(answerRegion).toContainText(/p\.\s*\d+|page\s+\d+/i, { timeout: 15_000 });
+
+    if (isMobile) {
+      await page.getByRole("button", { name: /^Sources/i }).click();
+    }
+    await expect(page.getByRole("region", { name: /retrieved sources/i })).toContainText(expectedTitle);
+
+    if (isMobile) {
+      await page.getByRole("button", { name: /^Notebook$/i }).click();
+    }
+    await askInput.fill("What is the capital city of Mars in the year 2099?");
+    await page.getByRole("button", { name: /^ask$/i }).click();
+    await expect(answerRegion).toContainText(/This isn't covered in your uploaded documents\./i, {
+      timeout: 30_000
+    });
+  } else {
+    if (isMobile) {
+      await page.getByRole("button", { name: /^Sources/i }).click();
+    }
+    await expect(page.getByRole("region", { name: /retrieved sources/i })).toContainText(expectedTitle);
+  }
 
   // 7. Zero horizontal overflow & WCAG 2.1 AA audit
   const overflow = await page.evaluate(() => document.documentElement.scrollWidth > window.innerWidth + 1);
